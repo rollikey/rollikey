@@ -42,7 +42,7 @@ export class FakeStripe {
           metadata: p.metadata ?? {}, description: p.description ?? null, latest_charge: null, amount_received: 0,
           application_fee_amount: p.application_fee_amount ?? null,
           status: confirmed ? (manual ? 'requires_capture' : 'succeeded') : 'requires_payment_method',
-          account: opts?.stripeAccount ?? null,
+          account: opts?.stripeAccount ?? null, created: Math.floor(Date.now() / 1000),
         };
         if (confirmed && !manual) this.makeCharge(pi);
         if (confirmed && manual) this.makeCharge(pi, false);
@@ -72,6 +72,16 @@ export class FakeStripe {
       if (pi.status === 'succeeded' || pi.status === 'canceled') throw this.err(`PaymentIntent status is ${pi.status}, cannot cancel`);
       pi.status = 'canceled';
       return pi;
+    },
+    /** Strongly consistent list: newest first, customer / created.gte filters, starting_after pagination. */
+    list: async (p: Obj = {}, _opts?: Obj) => {
+      this.note('paymentIntents.list', p, _opts);
+      let all = [...this.piMap.values()].reverse()
+        .filter((pi) => !p.customer || pi.customer === p.customer)
+        .filter((pi) => p.created?.gte === undefined || (pi.created ?? 0) >= p.created.gte);
+      if (p.starting_after) all = all.slice(all.findIndex((pi) => pi.id === p.starting_after) + 1);
+      const limit = p.limit ?? 10;
+      return { object: 'list', data: all.slice(0, limit), has_more: all.length > limit };
     },
     search: async (p: Obj, _opts?: Obj) => {
       const m = /metadata\['(\w+)'\]:'([^']*)'/.exec(String(p.query));
@@ -103,7 +113,7 @@ export class FakeStripe {
 
   /** Seed a succeeded, reusable-card payment (what a past customer order looks like). */
   seedPayment(amountCents: number, customer = id('cus')): { pi: Obj; charge: Obj } {
-    const pi: Obj = { id: id('pi'), object: 'payment_intent', amount: amountCents, currency: 'usd', customer, payment_method: id('pm'), capture_method: 'automatic', status: 'succeeded', metadata: {}, amount_received: amountCents, latest_charge: null };
+    const pi: Obj = { id: id('pi'), object: 'payment_intent', amount: amountCents, currency: 'usd', customer, payment_method: id('pm'), capture_method: 'automatic', status: 'succeeded', metadata: {}, amount_received: amountCents, latest_charge: null, created: Math.floor(Date.now() / 1000) };
     const charge = this.makeCharge(pi);
     this.piMap.set(pi.id, pi);
     return { pi, charge };

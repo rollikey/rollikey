@@ -8,6 +8,7 @@ import type pg from 'pg';
  * It listens on 127.0.0.1 only and never talks to github.com.
  */
 const REPO = 'rollikey-sandbox/demo';
+const MAX_BODY_BYTES = 1_000_000;
 export const sha = (s: string) => createHash('sha1').update(s).digest('hex');
 
 export async function seedGitHubSandbox(pool: pg.Pool): Promise<void> {
@@ -56,8 +57,17 @@ export function createGitHubSandbox(pool: pg.Pool): Server {
       const repo = decodeURIComponent(m[1]!);
       const rest = m[2]!;
       const chunks: Buffer[] = [];
-      for await (const c of req) chunks.push(c as Buffer);
-      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      let size = 0;
+      for await (const c of req) {
+        size += (c as Buffer).length;
+        if (size > MAX_BODY_BYTES) return send(413, { message: 'Request body too large' });
+        chunks.push(c as Buffer);
+      }
+      let body: any = {};
+      if (chunks.length) {
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return send(400, { message: 'Problems parsing JSON' }); }
+        if (body === null || typeof body !== 'object' || Array.isArray(body)) return send(400, { message: 'Body must be a JSON object' });
+      }
       await seedGitHubSandbox(pool);
 
       let g: RegExpExecArray | null;

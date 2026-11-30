@@ -3,16 +3,36 @@ import Stripe from 'stripe';
 import { z } from 'zod';
 import { evaluateGate, type GateLimits } from './gate.js';
 import {
+  assertNotFenced,
   assertRunId,
   completeAction,
+  failAction,
   insertSnapshot,
   noteActionError,
   recordAction,
   lockRunXact,
   nextSeq,
+  runLockKey,
   RollikeyError,
   type SnapshotRow,
 } from './ledger.js';
+
+/**
+ * A definitive Stripe rejection: the request was refused, so no money moved.
+ * Everything else (network errors, 5xx, unknown) leaves the outcome unknown.
+ */
+export function isDefinitiveStripeRejection(err: unknown): boolean {
+  const e = err as { type?: unknown; rawType?: unknown };
+  const definitive = new Set([
+    'StripeInvalidRequestError', 'StripeCardError', 'StripeAuthenticationError', 'StripePermissionError', 'StripeRateLimitError',
+    'invalid_request_error', 'card_error', 'authentication_error', 'permission_error', 'rate_limit_error',
+  ]);
+  return definitive.has(String(e?.type)) || definitive.has(String(e?.rawType));
+}
+
+/** A 'pending' snapshot younger than this may still have its Stripe call in flight. */
+const IN_FLIGHT_WINDOW_MS = 15 * 60_000;
+const isYoung = (snap: SnapshotRow) => Date.now() - new Date(snap.created_at).getTime() < IN_FLIGHT_WINDOW_MS;
 
 export const refundRequestSchema = z
   .object({
@@ -31,7 +51,7 @@ export type RefundRequest = z.infer<typeof refundRequestSchema>;
 export type RefundResult =
   | { status: 'applied'; runId: string; seq: number; snapshotId: string; amountCents: number; refundId: string; refundStatus: string | null }
   | { status: 'blocked'; runId: string; seq: number; snapshotId: string; amountCents: number; reason: string }
-  | { status: 'pending'; runId: string; seq: number; snapshotId: string; amountCents: number; error: string };
+  | { status: 'pending'; runId: string; seq: number; snapshotId: string; amountCents: number; error: string; refundId?: string };
 
 export const authorizeHoldSchema = z.object({
   runId: z.string(),
@@ -48,12 +68,14 @@ export const captureHoldsSchema = z.object({ runId: z.string() });
 export type AuthorizeHoldResult =
   | { status: 'applied'; runId: string; seq: number; snapshotId: string; amountCents: number; paymentIntentId: string; holdStatus: string; feeCents: number }
   | { status: 'blocked'; runId: string; seq: number; snapshotId: string; amountCents: number; reason: string }
-  | { status: 'pending'; runId: string; seq: number; snapshotId: string; amountCents: number; error: string };
+  | { status: 'pending'; runId: string; seq: number; snapshotId: string; amountCents: number; error: string; paymentIntentId?: string };
 
 export interface CaptureHoldsResult {
   runId: string;
   captured: { paymentIntentId: string; amountCents: number; feeCents: number }[];
   skipped: string[];
+  /** Per-hold failures; other holds of the run are still processed. */
+  failed: { snapshotId: string; paymentIntentId?: string; error: string }[];
   totalFeeCents: number;
 }
 
@@ -150,8 +172,9 @@ export class StripeProxy {
     if (!decision.allowed) return { status: 'blocked', ...base, reason: decision.reason };
 
     // 3. Execute. The idempotency key ties the Stripe refund to this ledger row.
+    let refund: Stripe.Refund;
     try {
-      const refund = await stripe.refunds.create(
+      refund = await stripe.refunds.create(
         {
           charge: charge.id,
           amount: amountCents,
@@ -160,21 +183,29 @@ export class StripeProxy {
         },
         { idempotencyKey: `rollikey-refund-${snap.id}` },
       );
-      await this.deps.pool.query(
-        `UPDATE rollikey_snapshots SET status = 'applied', after_state = $2 WHERE id = $1`,
-        [snap.id, JSON.stringify(refund)],
-      );
+    } catch (err) {
+      return this.stripeCallFailed(snap.id, err, base);
+    }
+    // Money moved. From here a ledger failure must leave the row 'pending', never 'failed'.
+    try {
+      await completeAction(this.deps.pool, snap.id, refund);
       return { status: 'applied', ...base, refundId: refund.id, refundStatus: refund.status };
     } catch (err) {
-      const message = (err as Error).message;
-      if (err instanceof Stripe.errors.StripeConnectionError || err instanceof Stripe.errors.StripeAPIError) {
-        // Outcome unknown: leave 'pending' so revert() reconciles against Stripe.
-        await this.deps.pool.query(`UPDATE rollikey_snapshots SET error = $2 WHERE id = $1`, [snap.id, message]);
-        return { status: 'pending', ...base, error: message };
-      }
-      await this.deps.pool.query(`UPDATE rollikey_snapshots SET status = 'failed', error = $2 WHERE id = $1`, [snap.id, message]);
+      const message = `refund ${refund.id} succeeded at Stripe but the ledger update failed: ${(err as Error).message}`;
+      await noteActionError(this.deps.pool, snap.id, message, refund).catch(() => {});
+      return { status: 'pending', ...base, refundId: refund.id, error: message };
+    }
+  }
+
+  /** Stripe call threw: 'failed' only on a definitive rejection, otherwise 'pending' (outcome unknown). */
+  private async stripeCallFailed<B extends object>(snapshotId: string, err: unknown, base: B): Promise<B & { status: 'pending'; error: string }> {
+    const message = (err as Error).message;
+    if (isDefinitiveStripeRejection(err)) {
+      await failAction(this.deps.pool, snapshotId, message);
       throw err;
     }
+    await noteActionError(this.deps.pool, snapshotId, `outcome unknown: ${message}`).catch(() => {});
+    return { ...base, status: 'pending', error: message };
   }
 
 
@@ -215,8 +246,9 @@ export class StripeProxy {
     const base = { runId: req.runId, seq: snap.seq, snapshotId: snap.id, amountCents: req.amountCents };
     if (!decision.allowed) return { status: 'blocked', ...base, reason: decision.reason };
 
+    let pi: Stripe.PaymentIntent;
     try {
-      const pi = await stripe.paymentIntents.create(
+      pi = await stripe.paymentIntents.create(
         {
           amount: req.amountCents,
           currency: req.currency,
@@ -228,50 +260,91 @@ export class StripeProxy {
         },
         { idempotencyKey: `rollikey-hold-${snap.id}`, ...requestOpts },
       );
-      const after: HoldState = { ...state, paymentIntentId: pi.id };
-      await completeAction(this.deps.pool, snap.id, after);
-      return { status: 'applied', ...base, paymentIntentId: pi.id, holdStatus: pi.status, feeCents: connectFeeCents(req.amountCents, connect.feeBps) };
     } catch (err) {
-      const message = (err as Error).message;
-      if (err instanceof Stripe.errors.StripeConnectionError || err instanceof Stripe.errors.StripeAPIError) {
-        await noteActionError(this.deps.pool, snap.id, message);
-        return { status: 'pending', ...base, error: message };
-      }
-      await this.deps.pool.query(`UPDATE rollikey_snapshots SET status = 'failed', error = $2 WHERE id = $1`, [snap.id, message]);
-      throw err;
+      return this.stripeCallFailed(snap.id, err, base);
     }
+    const after: HoldState = { ...state, paymentIntentId: pi.id };
+    try {
+      await completeAction(this.deps.pool, snap.id, after);
+    } catch (err) {
+      const message = `hold ${pi.id} was created at Stripe but the ledger update failed: ${(err as Error).message}`;
+      await noteActionError(this.deps.pool, snap.id, message, after).catch(() => {});
+      return { status: 'pending', ...base, paymentIntentId: pi.id, error: message } as AuthorizeHoldResult;
+    }
+    return { status: 'applied', ...base, paymentIntentId: pi.id, holdStatus: pi.status, feeCents: connectFeeCents(req.amountCents, connect.feeBps) };
   }
 
   /**
    * Capture every still-held authorisation of the run (call only after the run verified cleanly).
-   * In hosted Connect mode the application fee (feeBps) is taken on capture; a cancelled hold never pays a fee.
+   * Serialised under the run lock and refused once the run is fenced (reverted). One hold failing
+   * never stops the others. In hosted Connect mode the application fee (feeBps) is taken on capture;
+   * a cancelled hold never pays a fee.
    */
   async captureHolds(input: { runId: string }): Promise<CaptureHoldsResult> {
     const { runId } = captureHoldsSchema.parse(input);
     assertRunId(runId);
     const stripe = this.stripe;
-    const { rows } = await this.deps.pool.query<SnapshotRow>(
-      `SELECT * FROM rollikey_snapshots WHERE run_id = $1 AND action_type = 'stripe.authorize_hold' AND status = 'applied' ORDER BY seq`,
-      [runId],
-    );
-    const captured: CaptureHoldsResult['captured'] = [];
-    const skipped: string[] = [];
-    for (const snap of rows) {
-      const st = snap.after_state as HoldState;
-      if (!st.paymentIntentId || st.captured) { if (st.paymentIntentId) skipped.push(st.paymentIntentId); continue; }
-      const opts = st.stripeAccount ? { stripeAccount: st.stripeAccount } : {};
-      const pi = await stripe.paymentIntents.retrieve(st.paymentIntentId, {}, opts);
-      if (pi.status !== 'requires_capture') { skipped.push(pi.id); continue; }
-      const feeCents = connectFeeCents(pi.amount, st.feeBps);
-      const done = await stripe.paymentIntents.capture(
-        pi.id,
-        feeCents > 0 ? { application_fee_amount: feeCents } : {},
-        { idempotencyKey: `rollikey-capture-${snap.id}`, ...opts },
+    const client = await this.deps.pool.connect();
+    let locked = false;
+    try {
+      await client.query(`SET lock_timeout = '5s'`);
+      await client.query('SELECT pg_advisory_lock(hashtext($1))', [runLockKey(runId)]);
+      locked = true;
+      await client.query('SET lock_timeout = 0');
+      await assertNotFenced(client, runId);
+      const { rows } = await client.query<SnapshotRow>(
+        `SELECT * FROM rollikey_snapshots WHERE run_id = $1 AND action_type = 'stripe.authorize_hold' AND status = 'applied' ORDER BY seq`,
+        [runId],
       );
-      await this.deps.pool.query(`UPDATE rollikey_snapshots SET after_state = $2 WHERE id = $1`, [snap.id, JSON.stringify({ ...st, captured: true, feeCents })]);
-      captured.push({ paymentIntentId: done.id, amountCents: done.amount_received || done.amount, feeCents });
+      const captured: CaptureHoldsResult['captured'] = [];
+      const skipped: string[] = [];
+      const failed: CaptureHoldsResult['failed'] = [];
+      for (const snap of rows) {
+        const st = snap.after_state as HoldState;
+        if (!st.paymentIntentId || st.captured) { if (st.paymentIntentId) skipped.push(st.paymentIntentId); continue; }
+        const opts = st.stripeAccount ? { stripeAccount: st.stripeAccount } : {};
+        try {
+          const pi = await stripe.paymentIntents.retrieve(st.paymentIntentId, {}, opts);
+          if (pi.status !== 'requires_capture') { skipped.push(pi.id); continue; }
+          const feeCents = connectFeeCents(pi.amount, st.feeBps);
+          const done = await stripe.paymentIntents.capture(
+            pi.id,
+            feeCents > 0 ? { application_fee_amount: feeCents } : {},
+            { idempotencyKey: `rollikey-capture-${snap.id}`, ...opts },
+          );
+          captured.push({ paymentIntentId: done.id, amountCents: done.amount_received || done.amount, feeCents });
+          try {
+            await client.query(`UPDATE rollikey_snapshots SET after_state = $2 WHERE id = $1`, [snap.id, JSON.stringify({ ...st, captured: true, feeCents })]);
+          } catch (err) {
+            failed.push({ snapshotId: snap.id, paymentIntentId: done.id, error: `captured at Stripe, ledger update failed: ${(err as Error).message}` });
+          }
+        } catch (err) {
+          failed.push({ snapshotId: snap.id, paymentIntentId: st.paymentIntentId, error: (err as Error).message });
+        }
+      }
+      return { runId, captured, skipped, failed, totalFeeCents: captured.reduce((n, c) => n + c.feeCents, 0) };
+    } finally {
+      if (locked) await client.query('SELECT pg_advisory_unlock(hashtext($1))', [runLockKey(runId)]).catch(() => {});
+      await client.query('RESET lock_timeout').catch(() => {});
+      client.release();
     }
-    return { runId, captured, skipped, totalFeeCents: captured.reduce((n, c) => n + c.feeCents, 0) };
+  }
+
+  /** Strongly consistent lookup (list, never the eventually consistent search) of a PaymentIntent by metadata. */
+  private async findPaymentIntent(
+    params: Stripe.PaymentIntentListParams,
+    match: (pi: Stripe.PaymentIntent) => boolean,
+    opts: Stripe.RequestOptions = {},
+  ): Promise<Stripe.PaymentIntent | null> {
+    let startingAfter: string | undefined;
+    for (let page = 0; page < 50; page++) {
+      const res = await this.stripe.paymentIntents.list({ ...params, limit: 100, ...(startingAfter ? { starting_after: startingAfter } : {}) }, opts);
+      const hit = res.data.find(match);
+      if (hit) return hit;
+      if (!res.has_more || res.data.length === 0) return null;
+      startingAfter = res.data[res.data.length - 1]!.id;
+    }
+    throw new RollikeyError('lookup_too_large', 'Too many PaymentIntents to reconcile safely; manual review required');
   }
 
   /** Inverse of authorizeHold: cancel an uncaptured hold; if already captured, refund it (and the app fee). */
@@ -282,21 +355,35 @@ export class StripeProxy {
     let piId = st.paymentIntentId;
     if (!piId) {
       // 'pending': outcome unknown. Look the PaymentIntent up by the snapshot id we stamped on it.
-      const found = await stripe.paymentIntents.search({ query: `metadata['rollikey_snapshot_id']:'${snap.id}'`, limit: 1 }, opts);
-      piId = found.data[0]?.id;
-      if (!piId) return { type: 'noop', note: 'Hold was never created at Stripe' };
+      const createdFrom = Math.floor(new Date(snap.created_at).getTime() / 1000) - 300;
+      const found = await this.findPaymentIntent({ created: { gte: createdFrom } }, (pi) => pi.metadata?.rollikey_snapshot_id === snap.id, opts);
+      piId = found?.id;
+      if (!piId) {
+        if (isYoung(snap)) throw new RollikeyError('in_flight', `Hold for snapshot ${snap.id} is not visible at Stripe yet; retry the revert shortly`);
+        return { type: 'noop', note: 'Hold was never created at Stripe' };
+      }
     }
     const pi = await stripe.paymentIntents.retrieve(piId, {}, opts);
     if (pi.status === 'canceled') return { type: 'noop', paymentIntentId: pi.id, note: 'Hold already cancelled' };
-    if (pi.status === 'succeeded') {
-      const refund = await stripe.refunds.create(
-        { payment_intent: pi.id, ...(st.stripeAccount ? { refund_application_fee: true } : {}), metadata: { rollikey_run_id: snap.run_id, rollikey_snapshot_id: snap.id } },
-        { idempotencyKey: `rollikey-revert-${snap.id}`, ...opts },
-      );
-      return { type: 'captured_hold_refunded', paymentIntentId: pi.id, refundId: refund.id, amountCents: refund.amount };
+    if (pi.status === 'succeeded') return this.refundCapturedHold(snap, pi, st, opts);
+    try {
+      const cancelled = await stripe.paymentIntents.cancel(pi.id, { cancellation_reason: 'abandoned' }, opts);
+      return { type: 'hold_cancelled', paymentIntentId: cancelled.id, status: cancelled.status };
+    } catch (err) {
+      // Captured between our retrieve and cancel: compensate by refund instead of failing.
+      const again = await stripe.paymentIntents.retrieve(pi.id, {}, opts);
+      if (again.status === 'succeeded') return this.refundCapturedHold(snap, again, st, opts);
+      if (again.status === 'canceled') return { type: 'noop', paymentIntentId: again.id, note: 'Hold already cancelled' };
+      throw err;
     }
-    const cancelled = await stripe.paymentIntents.cancel(pi.id, { cancellation_reason: 'abandoned' }, opts);
-    return { type: 'hold_cancelled', paymentIntentId: cancelled.id, status: cancelled.status };
+  }
+
+  private async refundCapturedHold(snap: SnapshotRow, pi: Stripe.PaymentIntent, st: HoldState, opts: Stripe.RequestOptions): Promise<Record<string, unknown>> {
+    const refund = await this.stripe.refunds.create(
+      { payment_intent: pi.id, ...(st.stripeAccount ? { refund_application_fee: true } : {}), metadata: { rollikey_run_id: snap.run_id, rollikey_snapshot_id: snap.id } },
+      { idempotencyKey: `rollikey-revert-${snap.id}`, ...opts },
+    );
+    return { type: 'captured_hold_refunded', paymentIntentId: pi.id, refundId: refund.id, amountCents: refund.amount };
   }
 
   /**
@@ -313,11 +400,14 @@ export class StripeProxy {
     const before = snap.before_state as RefundBeforeState;
     let refund = (snap.after_state as Stripe.Refund | null) ?? null;
 
-    if (!refund) {
-      // 'pending' snapshot: find out whether the refund actually happened.
+    if (!refund?.id) {
+      // 'pending' snapshot: find out whether the refund actually happened (list is strongly consistent).
       const list = await stripe.refunds.list({ charge: before.charge.id, limit: 100 });
       refund = list.data.find((r) => r.metadata?.rollikey_snapshot_id === snap.id) ?? null;
-      if (!refund) return { type: 'noop', note: 'Refund was never created at Stripe' };
+      if (!refund) {
+        if (isYoung(snap)) throw new RollikeyError('in_flight', `Refund for snapshot ${snap.id} is not visible at Stripe yet; retry the revert shortly`);
+        return { type: 'noop', note: 'Refund was never created at Stripe' };
+      }
     }
 
     refund = await stripe.refunds.retrieve(refund.id);
@@ -328,9 +418,19 @@ export class StripeProxy {
       try {
         const cancelled = await stripe.refunds.cancel(refund.id);
         return { type: 'refund_cancelled', refundId: cancelled.id, refundStatus: cancelled.status };
-      } catch {
-        // Not cancellable after all; fall through to re-charge.
+      } catch (err) {
+        // Never assume: re-read the refund and only re-charge money that definitely left.
+        refund = await stripe.refunds.retrieve(refund.id);
+        if (refund.status === 'failed' || refund.status === 'canceled') {
+          return { type: 'noop', refundId: refund.id, note: `Refund ${refund.status}; nothing to re-charge` };
+        }
+        if (refund.status !== 'succeeded') {
+          throw new RollikeyError('refund_unresolved', `Refund ${refund.id} could not be cancelled (${(err as Error).message}) and is still ${refund.status}; halted for review, nothing was charged`);
+        }
       }
+    }
+    if (refund.status !== 'succeeded') {
+      throw new RollikeyError('refund_unresolved', `Refund ${refund.id} is ${refund.status}; halted for review, nothing was charged`);
     }
 
     const pi = before.paymentIntent;
@@ -342,6 +442,38 @@ export class StripeProxy {
         `Refund ${refund.id} succeeded and the original payment has no reusable customer + payment method; manual action required`,
       );
     }
+    const refundId = refund.id;
+    const reconciled = (r: Stripe.PaymentIntent) => {
+      if (r.status !== 'succeeded') throw new RollikeyError('recharge_failed', `Compensating charge ${r.id} is ${r.status}; manual review required`);
+      return { type: 'recharged', refundId, paymentIntentId: r.id, amountCents: r.amount };
+    };
+
+    // 1. A prior attempt (any age) left a receipt at Stripe: reconcile, never charge again.
+    const createdFrom = Math.floor(new Date(snap.created_at).getTime() / 1000) - 300;
+    const prior = await this.findPaymentIntent({ customer, created: { gte: createdFrom } }, (r) => r.metadata?.rollikey_reverses === refundId);
+    if (prior) {
+      await this.deps.pool.query(
+        `INSERT INTO rollikey_compensation_attempts (snapshot_id, provider_id) VALUES ($1, $2)
+         ON CONFLICT (snapshot_id) DO UPDATE SET provider_id = EXCLUDED.provider_id`,
+        [snap.id, prior.id],
+      );
+      return { ...reconciled(prior), note: 'Reconciled an earlier compensating charge' };
+    }
+
+    // 2. Durable one-shot claim: only the first attempt ever may issue the re-charge.
+    const claim = await this.deps.pool.query(
+      `INSERT INTO rollikey_compensation_attempts (snapshot_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING snapshot_id`,
+      [snap.id],
+    );
+    if (!claim.rowCount) {
+      const { rows } = await this.deps.pool.query<{ provider_id: string | null }>(
+        'SELECT provider_id FROM rollikey_compensation_attempts WHERE snapshot_id = $1', [snap.id]);
+      const providerId = rows[0]?.provider_id;
+      if (providerId) return { ...reconciled(await stripe.paymentIntents.retrieve(providerId)), note: 'Reconciled an earlier compensating charge' };
+      throw new RollikeyError('recharge_unreconciled', `A compensating charge for refund ${refundId} was already attempted and has no receipt at Stripe; manual review required (nothing charged now)`);
+    }
+
+    // 3. Issue it.
     const recharge = await stripe.paymentIntents.create(
       {
         amount: refund.amount,
@@ -350,14 +482,13 @@ export class StripeProxy {
         payment_method: paymentMethod,
         confirm: true,
         off_session: true,
-        description: `Rollikey revert of ${refund.id} (run ${snap.run_id})`,
-        metadata: { rollikey_run_id: snap.run_id, rollikey_snapshot_id: snap.id, rollikey_reverses: refund.id },
+        description: `Rollikey revert of ${refundId} (run ${snap.run_id})`,
+        metadata: { rollikey_run_id: snap.run_id, rollikey_snapshot_id: snap.id, rollikey_reverses: refundId },
       },
       { idempotencyKey: `rollikey-revert-${snap.id}` },
     );
-    if (recharge.status !== 'succeeded') {
-      throw new RollikeyError('recharge_failed', `Compensating charge ${recharge.id} ended in status ${recharge.status}`);
-    }
-    return { type: 'recharged', refundId: refund.id, paymentIntentId: recharge.id, amountCents: recharge.amount };
+    await this.deps.pool.query('UPDATE rollikey_compensation_attempts SET provider_id = $2 WHERE snapshot_id = $1', [snap.id, recharge.id])
+      .catch(() => {}); // the metadata receipt at Stripe still reconciles a retry
+    return reconciled(recharge);
   }
 }

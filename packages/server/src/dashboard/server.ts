@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -41,7 +42,25 @@ function safePilotUrl(raw: string | undefined): string {
   }
 }
 
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const DRILL_MODES = new Set<DrillMode>(['gemini', 'scripted', '5tool']);
+
+/** Refuse to expose the dashboard beyond loopback unless the operator configured host allow-listing or a token. */
+export function assertSafeBinding(host: string, env: NodeJS.ProcessEnv = process.env): void {
+  if (LOOPBACK.has(host)) return;
+  if ((env.DASHBOARD_ALLOWED_HOSTS ?? '').trim() || (env.DASHBOARD_TOKEN ?? '').trim()) return;
+  throw new Error(`Refusing to bind the dashboard to non-loopback host "${host}": set DASHBOARD_ALLOWED_HOSTS (public hostnames) and/or DASHBOARD_TOKEN first`);
+}
+
+const safeEqual = (a: string, b: string) => {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && timingSafeEqual(x, y);
+};
+
 export function createDashboard({ sp, port, host = '127.0.0.1' }: DashboardOptions): { server: Server; drills: DrillManager } {
+  assertSafeBinding(host);
+  const token = (process.env.DASHBOARD_TOKEN ?? '').trim();
   const pool = sp.infra.pool;
   const drills = new DrillManager(sp);
   /** ~1.7x => about a 50 s recording; set DEMO_SPEED=1 for a faster ~30 s run. */
@@ -60,6 +79,16 @@ export function createDashboard({ sp, port, host = '127.0.0.1' }: DashboardOptio
     res.end(JSON.stringify(body));
   };
 
+  /** Token mode: ?token=… once (sets an HttpOnly cookie), or an Authorization: Bearer header. */
+  const tokenOf = (req: IncomingMessage, url: URL): string | null => {
+    if (url.searchParams.has('token')) return url.searchParams.get('token');
+    const auth = req.headers.authorization;
+    if (auth?.startsWith('Bearer ')) return auth.slice(7).trim();
+    const cookie = /(?:^|;\s*)rollikey_token=([^;]+)/.exec(req.headers.cookie ?? '');
+    if (cookie) { try { return decodeURIComponent(cookie[1]!); } catch { return null; } }
+    return null;
+  };
+
   async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
     const chunks: Buffer[] = [];
     let size = 0;
@@ -69,15 +98,24 @@ export function createDashboard({ sp, port, host = '127.0.0.1' }: DashboardOptio
       chunks.push(c as Buffer);
     }
     if (size === 0) return {};
+    let parsed: unknown;
     try {
-      return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     } catch {
       throw new HttpError(400, 'Invalid JSON');
     }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new HttpError(400, 'JSON body must be an object');
+    return parsed as Record<string, unknown>;
   }
 
   const runIdParam = (raw: string) => {
-    const id = decodeURIComponent(raw);
+    let id: string;
+    try {
+      id = decodeURIComponent(raw);
+    } catch (err) {
+      if (err instanceof URIError) throw new HttpError(400, 'Invalid run id encoding');
+      throw err;
+    }
     if (!RUN_ID_PATTERN.test(id)) throw new HttpError(400, 'Invalid run id');
     return id;
   };
@@ -301,6 +339,22 @@ export function createDashboard({ sp, port, host = '127.0.0.1' }: DashboardOptio
       if (origin && ![...allowedHosts].some((h) => origin === `http://${h}` || origin === `https://${h}`)) throw new HttpError(403, 'Forbidden origin');
       if (req.headers['x-rollikey-ui'] !== '1') throw new HttpError(403, 'Missing X-Rollikey-UI header');
     }
+    // Token mode guards every /api/* call. Static pages carry no data (and keep the container healthcheck working).
+    if (token && (path.startsWith('/api/') || url.searchParams.has('token'))) {
+      const given = tokenOf(req, url);
+      if (!given || !safeEqual(given, token)) throw new HttpError(401, 'Missing or invalid dashboard token', 'unauthorized');
+      if (url.searchParams.has('token') && method === 'GET') {
+        // Move the token from the URL into an HttpOnly cookie and drop it from the address bar.
+        url.searchParams.delete('token');
+        res.writeHead(303, {
+          location: `${url.pathname}${url.search}`,
+          'set-cookie': `rollikey_token=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict${req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`,
+          'cache-control': 'no-store',
+        });
+        res.end();
+        return;
+      }
+    }
 
     if (method === 'GET' && (path === '/' || path === '/index.html')) {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
@@ -341,7 +395,11 @@ export function createDashboard({ sp, port, host = '127.0.0.1' }: DashboardOptio
 
     if (method === 'POST' && (m = /^\/api\/runs\/([^/]+)\/revert$/.exec(path))) {
       const runId = runIdParam(m[1]!);
-      const report = await sp.revert(runId);
+      const body = await readBody(req);
+      if (body.onDrift !== undefined && body.onDrift !== 'halt' && body.onDrift !== 'overwrite') {
+        throw new HttpError(400, 'onDrift must be "halt" or "overwrite"', 'invalid_on_drift');
+      }
+      const report = await sp.revert(runId, body.onDrift ? { onDrift: body.onDrift } : {});
       return json(res, 200, report);
     }
     if (method === 'POST' && (m = /^\/api\/runs\/([^/]+)\/replay$/.exec(path))) {
@@ -353,13 +411,17 @@ export function createDashboard({ sp, port, host = '127.0.0.1' }: DashboardOptio
       let result = await sp.airlock.releaseNow(id);
       if (result === 'not_held') result = await sp.slack.releaseNow(id);
       if (result === 'not_held') throw new HttpError(409, 'Email is no longer held (already released, cancelled or reverted)', 'not_held');
-      if (result === 'send_failed') throw new HttpError(502, 'SMTP send failed; message returned to the airlock queue', 'send_failed');
+      if (result === 'in_flight') throw new HttpError(409, 'Delivery was attempted and its outcome is unknown; the message stays in "releasing" for review', 'in_flight');
+      if (result === 'send_failed') throw new HttpError(502, 'Send failed; message returned to the airlock queue', 'send_failed');
       return json(res, 200, { status: 'released', id });
     }
     if (method === 'POST' && path === '/api/drill/stop') return json(res, 200, { stopped: drills.stop() });
     if (method === 'POST' && path === '/api/drill') {
       const body = await readBody(req);
-      const mode: DrillMode = body.mode === '5tool' ? '5tool' : body.mode === 'scripted' ? 'scripted' : 'gemini';
+      if (typeof body.mode !== 'string' || !DRILL_MODES.has(body.mode as DrillMode)) {
+        throw new HttpError(400, 'mode must be one of "gemini", "scripted", "5tool"', 'invalid_mode');
+      }
+      const mode = body.mode as DrillMode;
       try {
         const d = drills.start(mode);
         return json(res, 202, { drill: d });

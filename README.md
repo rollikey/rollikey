@@ -59,12 +59,14 @@ npx tsx packages/sdk/examples/quickstart.ts # SDK -> MCP stdio -> engine
 
 `rollikey_db_update`, `rollikey_db_delete`, `rollikey_stripe_refund`, `rollikey_stripe_authorize_hold`, `rollikey_stripe_capture_holds`, `rollikey_send_email`, S3/GitHub/Slack tools, `rollikey_revert`, `rollikey_get_run`. When the gate blocks a call, the tool returns `isError: true` with `status: "blocked"` and the reason.
 
-## Current v0.1.0 limits
+## Current v0.1.1 limits
 
-- The Postgres proxy accepts structured `where`/`set` calls, not raw SQL. Target tables need an `id` primary key. Tables starting with `rollikey_` are protected.
-- A Stripe refund can only be compensated if the original PaymentIntent has a customer and a reusable payment method. Otherwise revert stops with `revert_failed` and someone has to fix it by hand. Live keys (`sk_live_`) are refused.
-- Email delivery is at-most-once. A message that is mid-send when the process crashes stays in `releasing` and is not retried. Email that has already been sent cannot be recalled; `revert` lists it under `alreadySent`.
-- When a revert restores a row that changed after the agent touched it, the row ID is listed under `drifted`. The snapshot is still applied.
+- **Drift halts by default (Postgres, S3, GitHub).** If a target changed after the agent touched it (a row's updated columns, a deleted row that reappeared, an S3 object rewritten or re-created, a patched issue/PR field), `revert` stops that step before writing anything, marks it `revert_failed`, lists the IDs/keys/numbers under `drifted`, and keeps the newer edit. Call `revert(runId, { onDrift: 'overwrite' })` (SDK: `run.revert({ onDrift: 'overwrite' })`, MCP: `onDrift: "overwrite"`) to restore the snapshot anyway. Only the columns/fields the agent set are compared and restored. A deleted branch that reappears at a different SHA always halts (`branch_drift`).
+- **Runs are fenced on revert.** Once `revert(runId)` starts, the run is recorded in `rollikey_runs`: new mutations, emails and Slack posts in that run fail with `run_fenced`, and the airlock never releases its held messages. A side effect that lands after the revert is marked `revert_failed` for manual review; it is never shown as `applied`. Use a new `runId` for new work.
+- **Stripe refunds are compensated, not undone.** Revert cancels a refund that is still cancellable. A refund that already `succeeded` is offset by an off-session re-charge of the same customer + payment method, and only if the original PaymentIntent has both. Each re-charge is claimed once in `rollikey_compensation_attempts` and checked against Stripe (`metadata.rollikey_reverses`) first, so retries never charge twice. A refund that is neither cancellable nor `succeeded`, or an earlier attempt with no receipt at Stripe, halts with `revert_failed` for manual review. Live keys (`sk_live_`) are refused.
+- **Airlock submission is at-most-once (email and Slack).** Once a message is handed to SMTP/Slack it never goes back to `held`, except after a definitive rejection. If the outcome is unknown, or the database update after a successful send fails, the message stays `releasing`. `revert` reports it under `inFlight` (also included in `alreadySent`); a Slack post stuck there for over 5 minutes is reported as `delivery_unknown`. Sent email cannot be recalled.
+- **Postgres** accepts structured `where`/`set` calls, not raw SQL. Target tables need `id` as their single-column primary key. Deletes are blocked when other tables reference the target with `ON DELETE CASCADE / SET NULL / SET DEFAULT`. Rows with values JavaScript cannot represent exactly (BIGINT above 2^53, high-precision NUMERIC) are refused with `unsafe_numeric`. Tables starting with `rollikey_` are protected.
+- **Postgres needs a direct connection.** Revert holds a session-level advisory lock for the whole run. A transaction-mode pooler (e.g. PgBouncer `pool_mode=transaction`) does not keep that lock, so point `DATABASE_URL` at Postgres directly or use session pooling.
 
 ## Visual Trace & Airlock Dashboard
 
@@ -74,7 +76,10 @@ npm run dashboard   # http://localhost:3000 (needs `docker compose up -d`)
 
 Live run/tool-call trace with Before-State snapshots, the 60-second staging airlock
 (Release Early / Kill Switch), Shadow-State Replay, and a one-click Chaos Drill
-(Gemini agent or a deterministic scripted agent). Binds to `127.0.0.1` only.
+(Gemini agent or a deterministic scripted agent). Binds to `127.0.0.1` by default. It refuses to start on
+a non-loopback `DASHBOARD_HOST` unless `DASHBOARD_ALLOWED_HOSTS` or `DASHBOARD_TOKEN` is set. With
+`DASHBOARD_TOKEN`, every `/api/*` call needs the token: open `/?token=…` once (it moves into an HttpOnly cookie)
+or send `Authorization: Bearer …`.
 
 ## Hosted Cloud & Design-Partner Pilot
 
@@ -89,7 +94,9 @@ To self-host `@rollikey/mcp` internally using the included `Dockerfile` and `rai
 2. Set `DATABASE_URL`, `REDIS_URL`, `DASHBOARD_ALLOWED_HOSTS=<your-app>.up.railway.app`, and (optional) `ROLLIKEY_PILOT_URL`. The container binds `0.0.0.0` and reads Railway's `PORT`.
 3. Run `npm run db:migrate -w @rollikey/mcp` once in the Railway shell (we recommend starting with Stripe Test Mode keys while validating rules).
 
-*Security note: The open-core dashboard ships without built-in login auth—place self-hosted deployments behind Railway private networking or an auth proxy before exposing publicly.*
+*Security note: The open-core dashboard has no user accounts. Set `DASHBOARD_TOKEN` (a shared secret for the API) and keep self-hosted deployments behind Railway private networking or an auth proxy before exposing them publicly.*
+
+Optional MCP guards (all off by default): `ROLLIKEY_PINNED_RUN_ID` forces every call into one run, `ROLLIKEY_HIDE_OPERATOR_TOOLS=true` hides `rollikey_revert` / `rollikey_stripe_capture_holds` from the agent, and `ROLLIKEY_MAX_RUN_DOLLARS` / `ROLLIKEY_MAX_RUN_ITEMS` cap cumulative money / items per run.
 
 ## Licensing (open core)
 

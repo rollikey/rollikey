@@ -7,7 +7,7 @@ import {
 import type pg from 'pg';
 import { z } from 'zod';
 import {
-  RollikeyError, assertRunId, completeAction, evaluateBulk, noteActionError, recordAction, type SnapshotRow,
+  RollikeyError, assertRunId, completeAction, evaluateBulk, noteActionError, recordAction, type RestoreOptions, type SnapshotRow,
 } from './ledger.js';
 
 const BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
@@ -49,6 +49,8 @@ export interface ObjectHead {
   contentDisposition?: string;
   contentEncoding?: string;
   contentLanguage?: string;
+  /** e.g. 'AES256' or 'aws:kms'. With SSE-KMS the ETag is not an MD5 of the bytes. */
+  sse?: string;
 }
 export interface VaultedObject { key: string; existed: boolean; head?: ObjectHead; vaultKey?: string }
 
@@ -73,6 +75,7 @@ const toHead = (o: HeadObjectCommandOutput): ObjectHead => ({
   ...(o.ContentDisposition ? { contentDisposition: o.ContentDisposition } : {}),
   ...(o.ContentEncoding ? { contentEncoding: o.ContentEncoding } : {}),
   ...(o.ContentLanguage ? { contentLanguage: o.ContentLanguage } : {}),
+  ...(o.ServerSideEncryption ? { sse: String(o.ServerSideEncryption) } : {}),
 });
 const isMissing = (e: unknown) => {
   const x = e as { name?: string; $metadata?: { httpStatusCode?: number } };
@@ -107,9 +110,17 @@ export class S3Proxy {
     const head = await this.head(bucket, key);
     if (!head) return { key, existed: false };
     const vaultKey = `${runId}/${randomUUID()}/${key}`;
-    await this.deps.s3.send(new CopyObjectCommand({
-      Bucket: this.deps.vaultBucket, Key: vaultKey, CopySource: encodeCopySource(bucket, key), MetadataDirective: 'COPY',
-    }));
+    try {
+      await this.deps.s3.send(new CopyObjectCommand({
+        Bucket: this.deps.vaultBucket, Key: vaultKey, CopySource: encodeCopySource(bucket, key), MetadataDirective: 'COPY',
+        // Vault exactly the version we just inspected, not one written in between.
+        ...(head.etag ? { CopySourceIfMatch: `"${head.etag}"` } : {}),
+      }));
+    } catch (e) {
+      const status = (e as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode;
+      if (status === 412) throw new RollikeyError('object_changed', `s3://${bucket}/${key} changed while it was being vaulted; retry the call`);
+      throw e;
+    }
     return { key, existed: true, head, vaultKey };
   }
 
@@ -207,34 +218,79 @@ export class S3Proxy {
   }
 
   // ---- inverse used by revert() ----------------------------------------------------------------
-  async restore(snap: SnapshotRow): Promise<Record<string, unknown>> {
+  async restore(snap: SnapshotRow, opts: RestoreOptions = { onDrift: 'halt' }): Promise<Record<string, unknown>> {
     const { s3, vaultBucket } = this.deps;
+    if (snap.action_type === 's3.acl') return this.restoreAcl(snap);
     const before = snap.before_state as { bucket: string; objects: VaultedObject[] };
     const bucket = before.bucket;
     const after = (snap.after_state ?? {}) as { etag?: string };
-    if (snap.action_type === 's3.acl') return { type: 'acl_noop', bucket, note: 'ACL was only ever set to private; nothing to undo' };
+    const isPut = snap.action_type === 's3.put';
+
+    // Pass 1: HEAD every live key and decide, before mutating anything.
+    type Plan = { obj: VaultedObject; action: 'copy' | 'delete' | 'skip'; drift: boolean; note?: string };
+    const plan: Plan[] = [];
+    for (const obj of [...before.objects].reverse()) { // LIFO inside the snapshot too
+      if (!isPut && !obj.existed) continue; // never touch a key that was absent before the delete
+      const live = await this.head(bucket, obj.key);
+      const matchesBefore = obj.existed ? Boolean(live && live.etag === obj.head!.etag) : !live;
+      if (matchesBefore) { plan.push({ obj, action: 'skip', drift: false, note: 'already in its Before State' }); continue; }
+      const restoreAction = obj.existed ? 'copy' : 'delete';
+      if (isPut) {
+        // Expected live state: exactly what the agent wrote (known only once the put completed).
+        const isAgentWrite = Boolean(live && after.etag && live.etag === after.etag);
+        plan.push({ obj, action: restoreAction, drift: !isAgentWrite });
+      } else {
+        // Deleted by the agent: still absent is expected; a re-created key is someone else's newer write.
+        plan.push({ obj, action: 'copy', drift: Boolean(live) });
+      }
+    }
+    const drifted = plan.filter((p) => p.drift).map((p) => p.obj.key);
+    if (drifted.length > 0 && opts.onDrift === 'halt') {
+      throw new RollikeyError(
+        'object_drift',
+        `${drifted.length} object(s) in s3://${bucket} changed after the agent's ${snap.action_type} (${drifted.slice(0, 10).join(', ')}); ` +
+          `halted without touching S3. Review, then revert with { onDrift: 'overwrite' } to restore the vaulted version anyway`,
+        { drifted, bucket },
+      );
+    }
+
+    // Pass 2: mutate.
     const restored: string[] = [];
     const removed: string[] = [];
-    const drifted: string[] = [];
-    // LIFO inside the snapshot too.
-    for (const obj of [...before.objects].reverse()) {
-      if (snap.action_type === 's3.put') {
-        const cur = await this.head(bucket, obj.key);
-        if (cur && after.etag && cur.etag !== after.etag) drifted.push(obj.key);
-      }
-      if (!obj.existed) {
-        // Newly created by the agent: remove it.
+    const unchanged: string[] = [];
+    for (const { obj, action } of plan) {
+      if (action === 'skip') { unchanged.push(obj.key); continue; }
+      if (action === 'delete') {
         await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: obj.key }));
         removed.push(obj.key);
         continue;
       }
       await s3.send(new CopyObjectCommand({ Bucket: bucket, Key: obj.key, CopySource: encodeCopySource(vaultBucket, obj.vaultKey!), MetadataDirective: 'COPY' }));
       const now = await this.head(bucket, obj.key);
-      if (!now || now.etag !== obj.head!.etag || now.contentLength !== obj.head!.contentLength) {
-        throw new RollikeyError('restore_mismatch', `Restored ${obj.key} does not match the vaulted original (etag ${now?.etag} vs ${obj.head!.etag})`);
+      const orig = obj.head!;
+      // Multipart ("-" in the ETag) and SSE-KMS ETags are not content hashes: a correct copy may get a new one.
+      const etagComparable = !orig.etag.includes('-') && orig.sse !== 'aws:kms' && now?.sse !== 'aws:kms';
+      if (!now || now.contentLength !== orig.contentLength || (etagComparable && now.etag !== orig.etag)) {
+        throw new RollikeyError('restore_mismatch', `Restored ${obj.key} does not match the vaulted original (etag ${now?.etag} vs ${orig.etag}, ${now?.contentLength} vs ${orig.contentLength} bytes)`);
       }
       restored.push(obj.key);
     }
-    return { type: snap.action_type === 's3.put' ? 's3_put_reverted' : 's3_objects_restored', bucket, restored, removed, drifted };
+    return {
+      type: isPut ? 's3_put_reverted' : 's3_objects_restored', bucket, restored, removed, unchanged, drifted,
+      ...(drifted.length ? { overwritten: true } : {}),
+    };
+  }
+
+  /** Put the bucket's saved ACL (owner + grants) back. */
+  private async restoreAcl(snap: SnapshotRow): Promise<Record<string, unknown>> {
+    const before = snap.before_state as { bucket: string; owner: { ID?: string; DisplayName?: string } | null; grants: unknown[] };
+    if (!before.owner || !before.grants?.length) {
+      return { type: 'acl_not_restorable', bucket: before.bucket, note: 'The prior ACL could not be read when the action ran; nothing saved to restore' };
+    }
+    await this.deps.s3.send(new PutBucketAclCommand({
+      Bucket: before.bucket,
+      AccessControlPolicy: { Owner: before.owner, Grants: before.grants as never },
+    }));
+    return { type: 'acl_restored', bucket: before.bucket, grants: before.grants.length };
   }
 }

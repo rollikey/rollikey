@@ -7,7 +7,7 @@ import { S3Proxy, type S3AclRequest, type S3DeleteRequest, type S3PutRequest } f
 import { SlackProxy, type SlackArchiveRequest, type SlackPostRequest } from './slack.js';
 import { type SnapshotRow } from './ledger.js';
 import { PostgresProxy, TableCatalog, type DeleteRequest, type UpdateRequest } from './postgres.js';
-import { revertRun } from './revert.js';
+import { revertRun, type RevertOptions } from './revert.js';
 import { StripeProxy, type AuthorizeHoldRequest, type RefundRequest } from './stripe.js';
 
 export interface RollikeyOptions {
@@ -82,7 +82,7 @@ export function createRollikey(opts: RollikeyOptions = {}) {
     authorizeHold: (req: AuthorizeHoldRequest) => stripe.authorizeHold(req),
     captureHolds: (runId: string) => stripe.captureHolds({ runId }),
     sendEmail: (req: EmailRequest) => airlock.enqueue(req),
-    revert: async (runId: string) => (await init(), revertRun({ pool: infra.pool, airlock, postgres, stripe, s3, github, slack }, runId)),
+    revert: async (runId: string, opts: RevertOptions = {}) => (await init(), revertRun({ pool: infra.pool, airlock, postgres, stripe, s3, github, slack }, runId, opts)),
     async getRun(runId: string) {
       const { rows } = await infra.pool.query<SnapshotRow>(
         'SELECT * FROM rollikey_snapshots WHERE run_id = $1 ORDER BY seq',

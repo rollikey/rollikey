@@ -7,6 +7,7 @@ import {
   lockRunXact,
   nextSeq,
   RollikeyError,
+  type RestoreOptions,
   type SnapshotRow,
 } from './ledger.js';
 
@@ -92,11 +93,47 @@ export class TableCatalog {
     );
     if (rows.length === 0) throw new RollikeyError('unknown_table', `Unknown table "${table}"`);
     const cols = new Set(rows.map((r) => r.column_name));
-    if (!cols.has('id')) {
-      throw new RollikeyError('no_primary_key', `Table "${table}" needs an "id" column to be snapshot-restorable`);
+    // Snapshots are keyed by "id": it must be the table's whole (single-column) PRIMARY KEY.
+    const { rows: pk } = await this.pool.query<{ attname: string }>(
+      `SELECT a.attname
+         FROM pg_index i
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+        WHERE i.indrelid = to_regclass(format('public.%I', $1::text)) AND i.indisprimary`,
+      [table],
+    );
+    if (pk.length !== 1 || pk[0]!.attname !== 'id') {
+      throw new RollikeyError('no_primary_key', `Table "${table}" needs a single-column PRIMARY KEY named "id" to be snapshot-restorable`);
     }
     this.cache.set(table, cols);
     return cols;
+  }
+
+  /** Foreign keys on other tables whose ON DELETE would silently change rows we never snapshot. */
+  async cascadingReferences(table: string): Promise<{ constraint: string; child: string; action: string }[]> {
+    const { rows } = await this.pool.query<{ constraint: string; child: string; action: string }>(
+      `SELECT conname AS constraint, conrelid::regclass::text AS child,
+              CASE confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' ELSE 'SET DEFAULT' END AS action
+         FROM pg_constraint
+        WHERE contype = 'f' AND confrelid = to_regclass(format('public.%I', $1::text)) AND confdeltype IN ('c', 'n', 'd')
+        ORDER BY conname`,
+      [table],
+    );
+    return rows;
+  }
+}
+
+/**
+ * Fail closed on JS Number precision loss (BIGINT > 2^53, high-precision NUMERIC): the
+ * decoded JS values, re-encoded, must be jsonb-equal to Postgres' own text representation.
+ */
+export async function assertLossless(client: pg.PoolClient | pg.Pool, decoded: unknown[], raw: string[], what: string): Promise<void> {
+  if (decoded.length === 0) return;
+  const { rows } = await client.query<{ ok: boolean }>(
+    `SELECT COALESCE(bool_and(a::jsonb = b::jsonb), true) AS ok FROM unnest($1::text[], $2::text[]) AS u(a, b)`,
+    [decoded.map((d) => JSON.stringify(d)), raw],
+  );
+  if (!rows[0]!.ok) {
+    throw new RollikeyError('unsafe_numeric', `${what} contains a numeric value that JavaScript cannot represent exactly (e.g. a BIGINT above 2^53); refusing to act on a lossy copy`);
   }
 }
 
@@ -195,6 +232,7 @@ export class PostgresProxy {
 
     const params: unknown[] = [];
     const whereSql = buildWhere(req.where, cols, req.table, params);
+    const cascades = kind === 'pg.delete' ? await catalog.cascadingReferences(req.table) : [];
 
     const client = await pool.connect();
     try {
@@ -204,12 +242,13 @@ export class PostgresProxy {
 
       // Lock at most maxRows+1 matching rows: enough to decide the gate without
       // loading a whole table, and the locked set is exactly what we mutate.
-      const { rows: locked } = await client.query<{ row: Row }>(
-        `SELECT to_jsonb(t) AS row FROM ${table} AS t
+      const { rows: locked } = await client.query<{ row: Row; raw: string }>(
+        `SELECT to_jsonb(t) AS row, to_jsonb(t)::text AS raw FROM ${table} AS t
           WHERE ${whereSql} ORDER BY t.id LIMIT ${limits.maxRows + 1} FOR UPDATE`,
         params,
       );
       const before = locked.map((r) => r.row);
+      await assertLossless(client, before, locked.map((r) => r.raw), `Matched rows of "${req.table}"`);
 
       let rowsMatched = before.length;
       let amountCents = this.moneyMoved(before, set);
@@ -231,7 +270,12 @@ export class PostgresProxy {
         rowsMatched = Number(rows[0]!.n);
         amountCents = Number(rows[0]!.money);
       }
-      const decision = evaluateGate({ rowsAffected: rowsMatched, amountCents }, limits);
+      let decision = evaluateGate({ rowsAffected: rowsMatched, amountCents }, limits);
+      if (cascades.length > 0) {
+        const reason = `Cascade gate: deleting from "${req.table}" would also change rows that are never snapshotted (${cascades
+          .map((c) => `${c.child} ON DELETE ${c.action} via ${c.constraint}`).join('; ')})`;
+        decision = { allowed: false, reason: decision.allowed ? reason : `${decision.reason}; ${reason}` };
+      }
 
       if (!decision.allowed) {
         const snap = await insertSnapshot(client, {
@@ -259,11 +303,12 @@ export class PostgresProxy {
             setParams.push(v);
             return `${quoteIdent(k)} = $${setParams.length}`;
           });
-          const res = await client.query<{ row: Row }>(
-            `UPDATE ${table} AS t SET ${assignments.join(', ')} WHERE t.id = ANY($1) RETURNING to_jsonb(t) AS row`,
+          const res = await client.query<{ row: Row; raw: string }>(
+            `UPDATE ${table} AS t SET ${assignments.join(', ')} WHERE t.id = ANY($1) RETURNING to_jsonb(t) AS row, to_jsonb(t)::text AS raw`,
             setParams,
           );
           after = res.rows.map((r) => r.row);
+          await assertLossless(client, after, res.rows.map((r) => r.raw), `Updated rows of "${req.table}"`);
         } else {
           await client.query(`DELETE FROM ${table} AS t WHERE t.id = ANY($1)`, [ids]);
         }
@@ -320,40 +365,70 @@ export class PostgresProxy {
   // Inverse operations used by revert(). Run inside the caller's transaction.
   // -------------------------------------------------------------------------
 
-  async restore(client: pg.PoolClient, snap: SnapshotRow): Promise<Record<string, unknown>> {
+  async restore(client: pg.PoolClient, snap: SnapshotRow, opts: RestoreOptions = { onDrift: 'halt' }): Promise<Record<string, unknown>> {
     const tableName = snap.target;
     const cols = await this.deps.catalog.columns(tableName);
     const table = quoteIdent(tableName);
     const before = (snap.before_state ?? []) as Row[];
-    const afterById = new Map(((snap.after_state ?? []) as Row[]).map((r) => [String(r.id), r]));
-    const drifted: unknown[] = [];
-    const restoredIds: unknown[] = [];
+    const afterRows = (snap.after_state ?? []) as Row[];
+    const afterById = new Map(afterRows.map((r) => [String(r.id), r]));
+    const isUpdate = snap.action_type === 'pg.update';
 
+    // The snapshot we are about to write back must survive the JS round-trip exactly.
+    const { rows: exact } = await client.query<{ ok: boolean }>(
+      `SELECT before_state = $2::jsonb AND after_state IS NOT DISTINCT FROM $3::jsonb AS ok FROM rollikey_snapshots WHERE id = $1`,
+      [snap.id, JSON.stringify(snap.before_state), snap.after_state === null ? null : JSON.stringify(snap.after_state)],
+    );
+    if (exact[0] && !exact[0].ok) {
+      throw new RollikeyError('unsafe_numeric', `Snapshot ${snap.id} contains a numeric value JavaScript cannot represent exactly; restore it manually`);
+    }
+
+    // Only the columns the agent actually set are compared and restored on update, so
+    // trigger-maintained columns (updated_at, ...) neither false-halt nor get clobbered.
+    const touched = isUpdate
+      ? Object.keys(((snap.request ?? {}) as { set?: Record<string, unknown> }).set ?? {}).filter((c) => c !== 'id' && cols.has(c))
+      : [];
+
+    // Pass 1: lock every row and detect drift. Nothing is written yet.
+    const plan: { row: Row; present: boolean; drifted: boolean }[] = [];
     for (const row of before) {
-      const rowCols = Object.keys(row).filter((c) => cols.has(c));
-      const nonId = rowCols.filter((c) => c !== 'id');
-      const { rows: current } = await client.query<{ row: Row; matches_after: boolean | null }>(
-        `SELECT to_jsonb(t) AS row, to_jsonb(t) = $2::jsonb AS matches_after
+      const { rows: current } = await client.query<{ matches: boolean | null }>(
+        `SELECT (SELECT COALESCE(bool_and((to_jsonb(t) -> k) IS NOT DISTINCT FROM ($2::jsonb -> k)), true)
+                   FROM unnest($3::text[]) AS k) AS matches
            FROM ${table} AS t WHERE t.id = $1 FOR UPDATE`,
-        [row.id, JSON.stringify(afterById.get(String(row.id)) ?? null)],
+        [row.id, JSON.stringify(afterById.get(String(row.id)) ?? null), touched],
       );
+      const present = current.length > 0;
+      const drifted = isUpdate
+        ? !present || !afterById.has(String(row.id)) || current[0]!.matches !== true // changed (or deleted) after the agent
+        : present; // re-created after the agent deleted it
+      plan.push({ row, present, drifted });
+    }
+    const drifted = plan.filter((p) => p.drifted).map((p) => p.row.id);
+    if (drifted.length > 0 && opts.onDrift === 'halt') {
+      throw new RollikeyError(
+        'row_drift',
+        `${drifted.length} row(s) of "${tableName}" changed after the agent's ${snap.action_type} (ids ${drifted.slice(0, 20).join(', ')}); ` +
+          `halted to preserve the newer edits. Review, then revert with { onDrift: 'overwrite' } to restore the snapshot anyway`,
+        { drifted, table: tableName },
+      );
+    }
 
-      if (snap.action_type === 'pg.update' && (current.length === 0 || current[0]!.matches_after === false)) {
-        // Someone changed this row after the agent did; the snapshot still wins.
-        drifted.push(row.id);
-      }
-
-      if (current.length === 0) {
-        // Row is gone (deleted after an update, or the original delete): re-insert it verbatim.
+    // Pass 2: write the Before State back.
+    const restoredIds: unknown[] = [];
+    for (const { row, present } of plan) {
+      const rowCols = Object.keys(row).filter((c) => cols.has(c));
+      const restoreCols = isUpdate ? touched : rowCols.filter((c) => c !== 'id');
+      if (!present) {
         await client.query(
           `INSERT INTO ${table} (${rowCols.map(quoteIdent).join(', ')})
            SELECT ${rowCols.map((c) => `r.${quoteIdent(c)}`).join(', ')}
              FROM jsonb_populate_record(NULL::${table}, $1::jsonb) AS r`,
           [JSON.stringify(row)],
         );
-      } else if (nonId.length > 0) {
+      } else if (restoreCols.length > 0) {
         await client.query(
-          `UPDATE ${table} AS t SET ${nonId.map((c) => `${quoteIdent(c)} = r.${quoteIdent(c)}`).join(', ')}
+          `UPDATE ${table} AS t SET ${restoreCols.map((c) => `${quoteIdent(c)} = r.${quoteIdent(c)}`).join(', ')}
              FROM jsonb_populate_record(NULL::${table}, $1::jsonb) AS r
             WHERE t.id = r.id`,
           [JSON.stringify(row)],
@@ -363,10 +438,12 @@ export class PostgresProxy {
     }
 
     return {
-      type: snap.action_type === 'pg.update' ? 'rows_restored' : 'rows_reinserted',
+      type: isUpdate ? 'rows_restored' : 'rows_reinserted',
       table: tableName,
       restoredIds,
       drifted,
+      ...(drifted.length ? { overwritten: true } : {}),
+      ...(isUpdate ? { columns: touched } : {}),
     };
   }
 }

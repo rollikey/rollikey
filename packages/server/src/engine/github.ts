@@ -1,11 +1,30 @@
 import type pg from 'pg';
 import { z } from 'zod';
 import {
-  RollikeyError, assertRunId, completeAction, evaluateBulk, noteActionError, recordAction, type SnapshotRow,
+  RollikeyError, assertRunId, completeAction, evaluateBulk, noteActionError, recordAction, type RestoreOptions, type SnapshotRow,
 } from './ledger.js';
 
 const nameRe = /^[A-Za-z0-9_.-]{1,100}$/;
-const repoPart = z.string().regex(nameRe);
+/** Owner / repo path segment: no "." / ".." dot-segments (path traversal in /repos/{owner}/{repo}). */
+const repoPart = z.string().regex(nameRe).refine((v) => v !== '.' && v !== '..', { message: 'invalid repository path segment' });
+
+/**
+ * git check-ref-format rules for a branch name (plus a few stricter ones), so a name like
+ * "x/../main" can never resolve to another ref through URL dot-segment normalisation.
+ */
+export function assertValidBranchName(name: string): void {
+  const bad = (why: string) => new RollikeyError('invalid_branch', `Invalid branch name "${name.replace(/[\x00-\x1f\x7f]/g, '?')}": ${why}`);
+  if (!name || name.length > 255) throw bad('empty or too long');
+  if (/[\x00-\x20\x7f~^:?*[\\]/.test(name)) throw bad('control character, space or one of ~ ^ : ? * [ \\');
+  if (name.includes('..')) throw bad('contains ".."');
+  if (name.includes('@{') || name === '@') throw bad('contains "@{" or is "@"');
+  if (name.startsWith('/') || name.endsWith('/') || name.includes('//')) throw bad('leading, trailing or repeated "/"');
+  if (name.startsWith('.') || name.endsWith('.')) throw bad('leading or trailing "."');
+  if (name.endsWith('.lock')) throw bad('ends with ".lock"');
+  for (const part of name.split('/')) {
+    if (part.startsWith('.') || part.endsWith('.lock')) throw bad('a path component starts with "." or ends with ".lock"');
+  }
+}
 const patchSchema = z.object({
   title: z.string().min(1).max(256).optional(),
   body: z.string().max(65_536).nullable().optional(),
@@ -44,6 +63,11 @@ export interface GitHubDeps {
 }
 
 interface ItemState { number: number; title: string; body: string | null; state: string; labels: string[]; base?: string }
+type PatchField = 'title' | 'body' | 'state' | 'labels' | 'base';
+const fieldValue = (it: Partial<ItemState>, f: PatchField): string => {
+  const v = it[f];
+  return JSON.stringify(f === 'labels' ? [...((v as string[] | undefined) ?? [])].sort() : (v ?? null));
+};
 interface BranchState { name: string; sha: string; protected: boolean }
 
 export class GitHubError extends Error {
@@ -59,6 +83,9 @@ export class GitHubProxy {
   get live(): boolean { return Boolean(this.deps.token); }
 
   private repoOf(owner?: string, repo?: string): string {
+    for (const part of [owner, repo]) {
+      if (part !== undefined && (part === '.' || part === '..' || !nameRe.test(part))) throw new RollikeyError('invalid_repo', `Invalid repository path segment "${part}"`);
+    }
     if (owner && repo) return `${owner}/${repo}`;
     if (owner || repo) throw new RollikeyError('invalid_repo', 'Provide both owner and repo, or neither');
     return this.deps.defaultRepo;
@@ -120,17 +147,19 @@ export class GitHubProxy {
     const items: ItemState[] = [];
     for (const n of numbers) items.push(await this.readItem(repo, n, kind));
     const snap = await recordAction(this.deps.pool, { runId: req.runId, actionType, target: repo, status: 'pending', request: req, beforeState: { repo, kind, items }, rowsAffected: items.length, amountCents: 0 });
+    // Exact receipts: every item we PATCHed, as GitHub reported it right after our PATCH.
     const done: ItemState[] = [];
+    const fields = Object.keys(req.patch);
     try {
       for (const n of numbers) {
         await this.api('PATCH', repo, `${kind === 'pull' ? 'pulls' : 'issues'}/${n}`, req.patch);
         done.push(await this.readItem(repo, n, kind));
       }
-      await completeAction(this.deps.pool, snap.id, { repo, kind, items: done });
+      await completeAction(this.deps.pool, snap.id, { repo, kind, fields, items: done });
       return { status: 'applied', runId: req.runId, seq: snap.seq, snapshotId: snap.id, repo, items: done.length, numbers, amountCents: 0 };
     } catch (err) {
       // Partial progress stays 'pending' so revert() restores everything from before_state.
-      await noteActionError(this.deps.pool, snap.id, (err as Error).message, { repo, kind, items: done });
+      await noteActionError(this.deps.pool, snap.id, (err as Error).message, { repo, kind, fields, items: done });
       throw err;
     }
   }
@@ -140,6 +169,7 @@ export class GitHubProxy {
     assertRunId(req.runId);
     const repo = this.repoOf(req.owner, req.repo);
     const names = [...new Set(req.branches)];
+    for (const name of names) assertValidBranchName(name);
     const blockedWith = async (reason: string): Promise<GitHubResult> => {
       const snap = await recordAction(this.deps.pool, { runId: req.runId, actionType: 'github.branch_delete', target: repo, status: 'blocked', request: req, beforeState: { repo, branches: [] }, rowsAffected: names.length, amountCents: 0, blockReason: reason });
       return { status: 'blocked', runId: req.runId, seq: snap.seq, snapshotId: snap.id, reason, amountCents: 0 };
@@ -170,31 +200,76 @@ export class GitHubProxy {
   }
 
   // ---- inverse used by revert() ----------------------------------------------------------------
-  async restore(snap: SnapshotRow): Promise<Record<string, unknown>> {
+  async restore(snap: SnapshotRow, opts: RestoreOptions = { onDrift: 'halt' }): Promise<Record<string, unknown>> {
     if (snap.action_type === 'github.branch_delete') {
       const before = snap.before_state as { repo: string; branches: BranchState[] };
-      const recreated: string[] = [];
+      const todo: BranchState[] = [];
       const alreadyPresent: string[] = [];
+      // Check every branch before creating any.
       for (const b of [...before.branches].reverse()) {
+        assertValidBranchName(b.name);
         const cur = await this.readBranch(before.repo, b.name);
-        if (cur) {
-          if (cur.sha !== b.sha) throw new RollikeyError('branch_drift', `Branch "${b.name}" exists again at ${cur.sha}, not the saved ${b.sha}; manual action required`);
+        if (!cur) { todo.push(b); continue; }
+        if (cur.sha !== b.sha) {
+          throw new RollikeyError('branch_drift', `Branch "${b.name}" exists again at ${cur.sha}, not the saved ${b.sha}; manual action required`, { drifted: [b.name], repo: before.repo });
+        }
+        alreadyPresent.push(b.name); // exact saved SHA: idempotent success
+      }
+      const recreated: string[] = [];
+      for (const b of todo) {
+        try {
+          await this.createBranch(before.repo, b.name, b.sha);
+        } catch (err) {
+          // Lost a race with someone else creating it: fine only if it is at the saved SHA.
+          const cur = await this.readBranch(before.repo, b.name);
+          if (cur?.sha !== b.sha) throw err;
           alreadyPresent.push(b.name);
           continue;
         }
-        await this.createBranch(before.repo, b.name, b.sha);
         recreated.push(`${b.name}@${b.sha.slice(0, 7)}`);
       }
       return { type: 'branches_recreated', repo: before.repo, recreated, alreadyPresent };
     }
+
     const before = snap.before_state as { repo: string; kind: 'issue' | 'pull'; items: ItemState[] };
-    const restored: number[] = [];
+    const after = (snap.after_state ?? null) as { items?: ItemState[] } | null;
+    const patch = ((snap.request ?? {}) as { patch?: Partial<ItemState> }).patch ?? {};
+    const fields = (Object.keys(patch) as PatchField[]).filter((f) => f !== 'base' || before.kind === 'pull');
+    const receipts = new Map((after?.items ?? []).map((it) => [it.number, it]));
+    const path = (n: number) => `${before.kind === 'pull' ? 'pulls' : 'issues'}/${n}`;
+
+    // Pass 1: compare ONLY the patched fields of each live item, before any PATCH.
+    const plan: { it: ItemState; action: 'restore' | 'skip'; drift: boolean }[] = [];
     for (const it of [...before.items].reverse()) {
-      await this.api('PATCH', before.repo, `${before.kind === 'pull' ? 'pulls' : 'issues'}/${it.number}`, {
-        title: it.title, body: it.body, state: it.state, labels: it.labels, ...(it.base ? { base: it.base } : {}),
-      });
+      const live = await this.readItem(before.repo, it.number, before.kind);
+      // Expected post-agent value: the exact receipt, or (unconfirmed partial call) the patch itself.
+      const expected: Partial<ItemState> = receipts.get(it.number) ?? { ...it, ...patch };
+      const eq = (a: Partial<ItemState>, b: Partial<ItemState>) => fields.every((f) => fieldValue(a, f) === fieldValue(b, f));
+      if (eq(live, it)) plan.push({ it, action: 'skip', drift: false }); // untouched or already restored
+      else plan.push({ it, action: 'restore', drift: !eq(live, expected) });
+    }
+    const drifted = plan.filter((p) => p.drift).map((p) => p.it.number);
+    if (drifted.length > 0 && opts.onDrift === 'halt') {
+      throw new RollikeyError(
+        'item_drift',
+        `${drifted.length} ${before.kind === 'pull' ? 'pull request(s)' : 'issue(s)'} in ${before.repo} changed after the agent (#${drifted.join(', #')}); ` +
+          `halted before any PATCH. Review, then revert with { onDrift: 'overwrite' } to restore anyway`,
+        { drifted, repo: before.repo, fields },
+      );
+    }
+
+    const restored: number[] = [];
+    const unchanged: number[] = [];
+    for (const { it, action } of plan) {
+      if (action === 'skip') { unchanged.push(it.number); continue; }
+      const body: Record<string, unknown> = {};
+      for (const f of fields) if (f !== 'base' || it.base) body[f] = it[f] ?? null;
+      await this.api('PATCH', before.repo, path(it.number), body);
       restored.push(it.number);
     }
-    return { type: before.kind === 'pull' ? 'pulls_restored' : 'issues_restored', repo: before.repo, restored };
+    return {
+      type: before.kind === 'pull' ? 'pulls_restored' : 'issues_restored', repo: before.repo, fields, restored, unchanged, drifted,
+      ...(drifted.length ? { overwritten: true } : {}),
+    };
   }
 }

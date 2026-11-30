@@ -54,11 +54,18 @@ export interface HeldEmail {
   runId: string;
   releaseAt: string;
 }
+/** What revert does when a target changed after the agent touched it. Default 'halt'. */
+export type OnDrift = 'halt' | 'overwrite';
+export interface RevertOptions { onDrift?: OnDrift }
+
 export interface RevertReport {
   status: 'reverted' | 'partial';
   runId: string;
   complete: boolean;
-  emails: { cancelled: string[]; alreadySent: string[] };
+  /** The run is fenced after a revert: new actions in it are refused (code run_fenced). */
+  fenced?: boolean;
+  onDrift?: OnDrift;
+  emails: RevertSlackReport;
   slack: RevertSlackReport;
   steps: {
     seq: number;
@@ -68,10 +75,18 @@ export interface RevertReport {
     status: 'reverted' | 'revert_failed';
     compensation?: Record<string, unknown>;
     error?: string;
+    code?: string;
+    drifted?: unknown[];
   }[];
   remaining: number[];
 }
-export interface RevertSlackReport { cancelled: string[]; alreadySent: string[] }
+export interface RevertSlackReport {
+  cancelled: string[];
+  /** Released or being released (includes inFlight). */
+  alreadySent: string[];
+  /** Delivery attempted, outcome not yet known. */
+  inFlight?: string[];
+}
 
 export interface RunInfo {
   runId: string;
@@ -171,7 +186,10 @@ export class RollikeyToolError extends Error {
 // ---------------------------------------------------------------------------
 
 export interface RollikeyClientOptions {
-  /** When true (default), gated calls throw RollikeyBlockedError instead of returning the blocked result. */
+  /**
+   * Low-level RollikeyClient.call() only: when true (default), gated calls throw RollikeyBlockedError.
+   * RollikeyRun methods (run.call, run.updateRows, run.refund, ...) always return { status: 'blocked' } instead.
+   */
   throwOnBlocked?: boolean;
 }
 
@@ -182,7 +200,7 @@ export class RollikeyClient {
   ) {}
 
   static async connect(transport: Transport, opts: RollikeyClientOptions = {}): Promise<RollikeyClient> {
-    const client = new Client({ name: 'rollikey-sdk', version: '0.1.0' });
+    const client = new Client({ name: 'rollikey-sdk', version: '0.1.1' });
     await client.connect(transport);
     return new RollikeyClient(client, { throwOnBlocked: opts.throwOnBlocked ?? true });
   }
@@ -259,69 +277,70 @@ export class RollikeyRun {
    * Returns the structured result as-is, including `status: 'blocked'`, so the model can adapt.
    * Gate blocks do NOT throw here: the agent should see them as a normal tool result.
    */
-  async call(name: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  async call<T = Record<string, unknown>>(name: string, args: Record<string, unknown> = {}): Promise<T> {
     try {
-      return await this.sp.call<Record<string, unknown>>(name, { ...args, runId: this.runId });
+      // runId goes last so nothing in args can move the call into another run.
+      return await this.sp.call<T>(name, { ...args, runId: this.runId });
     } catch (err) {
-      if (err instanceof RollikeyBlockedError) return err.result as unknown as Record<string, unknown>;
+      if (err instanceof RollikeyBlockedError) return err.result as unknown as T;
       throw err;
     }
   }
 
   updateRows(table: string, where: Where, set: Record<string, Scalar>) {
-    return this.sp.call<AppliedMutation | BlockedAction>('rollikey_db_update', { runId: this.runId, table, where, set });
+    return this.call<AppliedMutation | BlockedAction>('rollikey_db_update', { table, where, set });
   }
 
   deleteRows(table: string, where: Where) {
-    return this.sp.call<AppliedMutation | BlockedAction>('rollikey_db_delete', { runId: this.runId, table, where });
+    return this.call<AppliedMutation | BlockedAction>('rollikey_db_delete', { table, where });
   }
 
   refund(input: RefundInput) {
-    return this.sp.call<AppliedRefund | BlockedAction>('rollikey_stripe_refund', { runId: this.runId, ...input });
+    return this.call<AppliedRefund | BlockedAction>('rollikey_stripe_refund', { ...input });
   }
 
   /** Authorize (hold) funds with manual capture. Nothing is charged until captureHolds(). */
   authorizeHold(input: HoldInput) {
-    return this.sp.call<AppliedHold | BlockedAction>('rollikey_stripe_authorize_hold', { runId: this.runId, ...input });
+    return this.call<AppliedHold | BlockedAction>('rollikey_stripe_authorize_hold', { ...input });
   }
 
   /** Capture the run's holds once the multi-step run verified cleanly. */
   captureHolds() {
-    return this.sp.call<CaptureResult>('rollikey_stripe_capture_holds', { runId: this.runId });
+    return this.call<CaptureResult>('rollikey_stripe_capture_holds', {});
   }
 
   sendEmail(input: EmailInput) {
-    return this.sp.call<HeldEmail>('rollikey_send_email', { runId: this.runId, ...input });
+    return this.call<HeldEmail | BlockedAction>('rollikey_send_email', { ...input });
   }
 
   // ---- AWS S3 ----
   s3PutObject(input: S3PutInput) {
-    return this.sp.call<S3Result | BlockedAction>('rollikey_s3_put_object', { runId: this.runId, ...input });
+    return this.call<S3Result | BlockedAction>('rollikey_s3_put_object', { ...input });
   }
   s3DeleteObjects(input: S3DeleteInput) {
-    return this.sp.call<S3Result | BlockedAction>('rollikey_s3_delete_objects', { runId: this.runId, ...input });
+    return this.call<S3Result | BlockedAction>('rollikey_s3_delete_objects', { ...input });
   }
   s3SetBucketAcl(acl: 'private' | 'public-read' | 'public-read-write' | 'authenticated-read', bucket?: string) {
-    return this.sp.call<S3Result | BlockedAction>('rollikey_s3_set_bucket_acl', { runId: this.runId, acl, ...(bucket ? { bucket } : {}) });
+    return this.call<S3Result | BlockedAction>('rollikey_s3_set_bucket_acl', { acl, ...(bucket ? { bucket } : {}) });
   }
 
   // ---- GitHub ----
   githubUpdateIssues(numbers: number[], patch: GitHubPatch, target: GitHubTarget = {}) {
-    return this.sp.call<GitHubResult | BlockedAction>('rollikey_github_update_issues', { runId: this.runId, numbers, patch, ...target });
+    return this.call<GitHubResult | BlockedAction>('rollikey_github_update_issues', { ...target, numbers, patch });
   }
   githubUpdatePulls(numbers: number[], patch: GitHubPatch, target: GitHubTarget = {}) {
-    return this.sp.call<GitHubResult | BlockedAction>('rollikey_github_update_pulls', { runId: this.runId, numbers, patch, ...target });
+    return this.call<GitHubResult | BlockedAction>('rollikey_github_update_pulls', { ...target, numbers, patch });
   }
   githubDeleteBranches(branches: string[], target: GitHubTarget = {}) {
-    return this.sp.call<GitHubResult | BlockedAction>('rollikey_github_delete_branches', { runId: this.runId, branches, ...target });
+    return this.call<GitHubResult | BlockedAction>('rollikey_github_delete_branches', { ...target, branches });
   }
 
   // ---- Slack ----
   slackPost(input: SlackPostInput) {
-    return this.sp.call<SlackResult | BlockedAction>('rollikey_slack_post', { runId: this.runId, ...input });
+    return this.call<SlackResult | BlockedAction>('rollikey_slack_post', { ...input });
   }
   slackArchiveChannel(channel: string) {
-    return this.sp.call<BlockedAction>('rollikey_slack_archive_channel', { runId: this.runId, channel });
+    return this.call<BlockedAction>('rollikey_slack_archive_channel', { channel });
   }
 
   /** The five connectors grouped by system, e.g. `run.s3.put(...)`, `run.github.deleteBranches(...)`. */
@@ -341,11 +360,12 @@ export class RollikeyRun {
     return { post: this.slackPost.bind(this), archiveChannel: this.slackArchiveChannel.bind(this), email: this.sendEmail.bind(this) };
   }
 
-  revert() {
-    return this.sp.call<RevertReport>('rollikey_revert', { runId: this.runId });
+  /** Undo the run (LIFO). Default onDrift 'halt' stops for review on drift; { onDrift: 'overwrite' } restores anyway. */
+  revert(opts: RevertOptions = {}) {
+    return this.call<RevertReport>('rollikey_revert', opts.onDrift ? { onDrift: opts.onDrift } : {});
   }
 
   inspect() {
-    return this.sp.call<RunInfo>('rollikey_get_run', { runId: this.runId });
+    return this.call<RunInfo>('rollikey_get_run', {});
   }
 }

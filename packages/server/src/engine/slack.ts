@@ -1,7 +1,14 @@
 import type pg from 'pg';
 import type { Redis } from 'ioredis';
 import { z } from 'zod';
-import { RollikeyError, assertRunId, completeAction, evaluateBulk, noteActionError, recordAction, type SnapshotRow } from './ledger.js';
+import { STALE_RELEASING_SECONDS, delHolds, notFencedSql, redisHoldSeconds } from './airlock.js';
+import { RollikeyError, assertRunId, completeAction, evaluateBulk, failAction, lockRunXact, noteActionError, recordAction, type SnapshotRow } from './ledger.js';
+
+/** Slack (or the local sink) definitively refused the post: it certainly was not delivered. */
+export class SlackRejectedError extends Error {
+  constructor(message: string, readonly slackError?: string) { super(message); this.name = 'SlackRejectedError'; }
+}
+interface Delivered { ts: string; channelId: string }
 
 export const slackPostSchema = z.object({
   runId: z.string(),
@@ -23,7 +30,7 @@ export type SlackBackendName = 'sink' | 'bot' | 'webhook';
 export interface SlackQueueRow {
   id: string; run_id: string; status: 'held' | 'releasing' | 'released' | 'cancelled' | 'failed'; channel: string; text: string;
   thread_ts: string | null; reason: string; release_at: Date; attempts: number; message_ts: string | null; error: string | null;
-  created_at: Date; released_at: Date | null; cancelled_at: Date | null;
+  created_at: Date; released_at: Date | null; cancelled_at: Date | null; releasing_at?: Date | null; message_channel?: string | null;
 }
 
 export interface SlackDeps {
@@ -71,26 +78,49 @@ export class SlackProxy {
       return { status: 'blocked', runId: req.runId, seq: snap.seq, snapshotId: snap.id, reason, amountCents: 0 };
     }
     const reasons = this.classify(channel, req.text);
-    const snap = await recordAction(pool, { runId: req.runId, actionType: 'slack.post', target: `#${channel}`, status: 'pending', request: req, beforeState: { channel, existed: false }, rowsAffected: 1, amountCents: 0 });
+    const mode = reasons.length ? 'airlock' : 'direct';
+    const snap = await recordAction(pool, { runId: req.runId, actionType: 'slack.post', target: `#${channel}`, status: 'pending', request: req, beforeState: { channel, existed: false, mode }, rowsAffected: 1, amountCents: 0 });
     const base = { runId: req.runId, seq: snap.seq, snapshotId: snap.id, channel, amountCents: 0 as const };
-    try {
-      if (reasons.length) {
-        const { rows } = await pool.query<SlackQueueRow>(
+    if (mode === 'airlock') {
+      let row: SlackQueueRow;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await lockRunXact(client, req.runId); // a fenced (reverted) run cannot queue new posts
+        const { rows } = await client.query<SlackQueueRow>(
           `INSERT INTO rollikey_slack_queue (run_id, status, channel, text, thread_ts, reason, release_at)
            VALUES ($1, 'held', $2, $3, $4, $5, now() + make_interval(secs => $6)) RETURNING *`,
           [req.runId, channel, req.text, req.threadTs ?? null, reasons.join('; '), this.deps.holdSeconds]);
-        const row = rows[0]!;
-        await redis.set(slackHoldKey(row.id), req.runId, 'EX', this.deps.holdSeconds);
-        await completeAction(pool, snap.id, { mode: 'airlock', queueId: row.id, channel, releaseAt: row.release_at, reasons });
-        return { status: 'held', ...base, id: row.id, releaseAt: row.release_at, reasons };
+        row = rows[0]!;
+        await redis.set(slackHoldKey(row.id), req.runId, 'EX', redisHoldSeconds(this.deps.holdSeconds));
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        await failAction(pool, snap.id, (err as Error).message).catch(() => {}); // nothing was queued
+        throw err;
+      } finally {
+        client.release();
       }
-      const ts = await this.deliver({ channel, text: req.text, threadTs: req.threadTs, runId: req.runId });
-      await completeAction(pool, snap.id, { mode: 'direct', channel, ts, backend: this.backend });
-      return { status: 'applied', ...base, ts, backend: this.backend };
+      // Queued. If the ledger update fails, the row stays 'pending' and revert() cancels by run.
+      await completeAction(pool, snap.id, { mode: 'airlock', queueId: row.id, channel, releaseAt: row.release_at, reasons });
+      return { status: 'held', ...base, id: row.id, releaseAt: row.release_at, reasons };
+    }
+    let sent: Delivered;
+    try {
+      sent = await this.deliver({ channel, text: req.text, threadTs: req.threadTs, runId: req.runId });
     } catch (err) {
-      await noteActionError(pool, snap.id, (err as Error).message);
+      if (err instanceof SlackRejectedError) await failAction(pool, snap.id, err.message).catch(() => {});
+      else await noteActionError(pool, snap.id, `delivery outcome unknown: ${(err as Error).message}`).catch(() => {});
       throw err;
     }
+    try {
+      await completeAction(pool, snap.id, { mode: 'direct', channel, channelId: sent.channelId, ts: sent.ts, backend: this.backend });
+    } catch (err) {
+      // Posted. Keep the receipt on the still-'pending' row so revert() can retract it.
+      await noteActionError(pool, snap.id, (err as Error).message, { mode: 'direct', channel, channelId: sent.channelId, ts: sent.ts, backend: this.backend }).catch(() => {});
+      throw err;
+    }
+    return { status: 'applied', ...base, ts: sent.ts, backend: this.backend };
   }
 
   /** Channel archiving is never allowed through the proxy: always blocked, always recorded. */
@@ -104,22 +134,29 @@ export class SlackProxy {
   }
 
   // ---- delivery backends -----------------------------------------------------------------------
-  private async deliver(m: { channel: string; text: string; threadTs?: string | undefined; runId: string }): Promise<string> {
+  private async deliver(m: { channel: string; text: string; threadTs?: string | undefined; runId: string }): Promise<Delivered> {
     const { botToken, webhookUrl, pool } = this.deps;
     if (botToken) {
       const r = await this.slackApi('chat.postMessage', { channel: m.channel, text: m.text, ...(m.threadTs ? { thread_ts: m.threadTs } : {}) });
-      return String(r.ts);
+      // chat.delete needs the channel ID Slack resolved the name to.
+      return { ts: String(r.ts), channelId: String(r.channel ?? m.channel) };
     }
     if (webhookUrl) {
       const res = await fetch(webhookUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: m.text, channel: m.channel }) });
+      if (res.status >= 400 && res.status < 500) throw new SlackRejectedError(`Slack webhook HTTP ${res.status}`);
       if (!res.ok) throw new Error(`Slack webhook HTTP ${res.status}`);
-      return `webhook:${Date.now()}`;
+      return { ts: `webhook:${Date.now()}`, channelId: m.channel };
     }
-    const { rows } = await pool.query<{ ts: string }>(
-      `INSERT INTO rollikey_slack_sink (ts, channel, text, thread_ts, run_id)
-       VALUES (to_char(extract(epoch FROM clock_timestamp()), 'FM9999999999.000000') || nextval('rollikey_slack_sink_id_seq')::text, $1, $2, $3, $4) RETURNING ts`,
-      [m.channel, m.text, m.threadTs ?? null, m.runId]);
-    return rows[0]!.ts;
+    let rows: { ts: string }[];
+    try {
+      ({ rows } = await pool.query<{ ts: string }>(
+        `INSERT INTO rollikey_slack_sink (ts, channel, text, thread_ts, run_id)
+         VALUES (to_char(extract(epoch FROM clock_timestamp()), 'FM9999999999.000000') || nextval('rollikey_slack_sink_id_seq')::text, $1, $2, $3, $4) RETURNING ts`,
+        [m.channel, m.text, m.threadTs ?? null, m.runId]));
+    } catch (err) {
+      throw new SlackRejectedError(`Slack sink insert failed: ${(err as Error).message}`);
+    }
+    return { ts: rows[0]!.ts, channelId: m.channel };
   }
 
   private async slackApi(method: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -127,13 +164,20 @@ export class SlackProxy {
       method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8', authorization: `Bearer ${this.deps.botToken}` }, body: JSON.stringify(body),
     });
     const j = (await res.json()) as { ok: boolean; error?: string } & Record<string, unknown>;
-    if (!j.ok) throw new Error(`Slack ${method} failed: ${j.error ?? res.status}`);
+    if (!j.ok) throw new SlackRejectedError(`Slack ${method} failed: ${j.error ?? res.status}`, j.error);
     return j;
   }
 
   private async retract(channel: string, ts: string): Promise<Record<string, unknown>> {
     if (this.deps.botToken) {
-      await this.slackApi('chat.delete', { channel, ts });
+      try {
+        await this.slackApi('chat.delete', { channel, ts });
+      } catch (err) {
+        if (err instanceof SlackRejectedError && err.slackError === 'message_not_found') {
+          return { type: 'slack_message_deleted', channel, ts, note: 'Message was already gone' };
+        }
+        throw err;
+      }
       return { type: 'slack_message_deleted', channel, ts };
     }
     if (this.deps.webhookUrl || ts.startsWith('webhook:')) {
@@ -144,34 +188,52 @@ export class SlackProxy {
   }
 
   // ---- airlock -----------------------------------------------------------------------------------
-  async cancelRun(runId: string): Promise<{ cancelled: string[]; alreadySent: string[] }> {
+  async cancelRun(runId: string): Promise<{ cancelled: string[]; alreadySent: string[]; inFlight: string[] }> {
     const { pool, redis } = this.deps;
     const { rows } = await pool.query<{ id: string }>(
       `UPDATE rollikey_slack_queue SET status = 'cancelled', cancelled_at = now() WHERE run_id = $1 AND status = 'held' RETURNING id`, [runId]);
     const cancelled = rows.map((r) => r.id);
-    if (cancelled.length) await redis.del(...cancelled.map(slackHoldKey));
-    const { rows: sent } = await pool.query<{ id: string }>(
-      `SELECT id FROM rollikey_slack_queue WHERE run_id = $1 AND status IN ('releasing', 'released') ORDER BY created_at`, [runId]);
-    return { cancelled, alreadySent: sent.map((r) => r.id) };
+    await delHolds(redis, cancelled.map(slackHoldKey), this.deps.log);
+    const { rows: sent } = await pool.query<{ id: string; status: string }>(
+      `SELECT id, status FROM rollikey_slack_queue WHERE run_id = $1 AND status IN ('releasing', 'released') ORDER BY created_at`, [runId]);
+    return { cancelled, alreadySent: sent.map((r) => r.id), inFlight: sent.filter((r) => r.status === 'releasing').map((r) => r.id) };
   }
 
+  /** At-most-once: after delivery was attempted, the row only goes back to 'held' on a definitive rejection. */
   private async deliverQueued(id: string): Promise<boolean> {
     const { pool } = this.deps;
     const { rows } = await pool.query<SlackQueueRow>(
-      `UPDATE rollikey_slack_queue SET status = 'releasing', attempts = attempts + 1 WHERE id = $1 AND status = 'held' RETURNING *`, [id]);
+      `UPDATE rollikey_slack_queue SET status = 'releasing', releasing_at = now(), attempts = attempts + 1
+        WHERE id = $1 AND status = 'held' AND ${notFencedSql('rollikey_slack_queue')} RETURNING *`, [id]);
     const msg = rows[0];
     if (!msg) return false;
+    let sent: Delivered;
     try {
-      const ts = await this.deliver({ channel: msg.channel, text: msg.text, threadTs: msg.thread_ts ?? undefined, runId: msg.run_id });
-      await pool.query(`UPDATE rollikey_slack_queue SET status = 'released', released_at = now(), message_ts = $2, error = NULL WHERE id = $1`, [id, ts]);
-      this.deps.log?.(`slack airlock: released ${id} (run ${msg.run_id}) to #${msg.channel}`);
-      return true;
+      sent = await this.deliver({ channel: msg.channel, text: msg.text, threadTs: msg.thread_ts ?? undefined, runId: msg.run_id });
     } catch (err) {
-      const giveUp = msg.attempts >= MAX_ATTEMPTS;
-      await pool.query(`UPDATE rollikey_slack_queue SET status = $2, error = $3, release_at = now() + make_interval(secs => $4) WHERE id = $1`,
-        [id, giveUp ? 'failed' : 'held', (err as Error).message, 10 * msg.attempts]);
+      const message = (err as Error).message;
+      if (err instanceof SlackRejectedError) {
+        const giveUp = msg.attempts >= MAX_ATTEMPTS;
+        await pool.query(
+          `UPDATE rollikey_slack_queue SET status = $2, error = $3, release_at = now() + make_interval(secs => $4), releasing_at = NULL
+            WHERE id = $1 AND status = 'releasing'`,
+          [id, giveUp ? 'failed' : 'held', message, 10 * msg.attempts]).catch(() => {});
+      } else {
+        await pool.query(`UPDATE rollikey_slack_queue SET error = $2 WHERE id = $1 AND status = 'releasing'`, [id, `delivery outcome unknown: ${message}`]).catch(() => {});
+      }
+      this.deps.log?.(`slack airlock: delivery failed for ${id}: ${message}`);
       return false;
     }
+    try {
+      await pool.query(
+        `UPDATE rollikey_slack_queue SET status = 'released', released_at = now(), message_ts = $2, message_channel = $3, error = NULL
+          WHERE id = $1 AND status = 'releasing'`,
+        [id, sent.ts, sent.channelId]);
+    } catch (err) {
+      this.deps.log?.(`slack airlock: ${id} was POSTED (ts ${sent.ts}) but could not be marked released (${(err as Error).message}); it stays 'releasing'`);
+    }
+    this.deps.log?.(`slack airlock: released ${id} (run ${msg.run_id}) to #${msg.channel}`);
+    return true;
   }
 
   async releaseDue(limit = 25): Promise<number> {
@@ -185,11 +247,14 @@ export class SlackProxy {
     return n;
   }
 
-  async releaseNow(id: string): Promise<'released' | 'not_held' | 'send_failed'> {
+  async releaseNow(id: string): Promise<'released' | 'not_held' | 'send_failed' | 'in_flight'> {
     const { rows } = await this.deps.pool.query(`SELECT 1 FROM rollikey_slack_queue WHERE id = $1 AND status = 'held'`, [id]);
     if (!rows.length) return 'not_held';
-    await this.deps.redis.del(slackHoldKey(id));
-    return (await this.deliverQueued(id)) ? 'released' : 'send_failed';
+    await delHolds(this.deps.redis, [slackHoldKey(id)], this.deps.log);
+    if (await this.deliverQueued(id)) return 'released';
+    const { rows: after } = await this.deps.pool.query<{ status: string }>(`SELECT status FROM rollikey_slack_queue WHERE id = $1`, [id]);
+    const st = after[0]?.status;
+    return st === 'released' ? 'released' : st === 'cancelled' ? 'not_held' : st === 'releasing' ? 'in_flight' : 'send_failed';
   }
 
   async listRun(runId: string): Promise<SlackQueueRow[]> {
@@ -203,19 +268,35 @@ export class SlackProxy {
 
   // ---- inverse used by revert() ----------------------------------------------------------------
   async compensate(snap: SnapshotRow): Promise<Record<string, unknown>> {
-    const after = (snap.after_state ?? null) as { mode?: string; queueId?: string; channel?: string; ts?: string } | null;
-    if (!after) return { type: 'noop', note: 'Slack post was never issued' };
-    if (after.mode === 'direct') return this.retract(after.channel!, after.ts!);
-    const { rows } = await this.deps.pool.query<SlackQueueRow>('SELECT * FROM rollikey_slack_queue WHERE id = $1', [after.queueId]);
+    if (snap.action_type === 'slack.archive') return { type: 'noop', note: 'Channel archiving is always blocked; nothing was archived' };
+    const before = (snap.before_state ?? {}) as { mode?: 'airlock' | 'direct' };
+    const after = (snap.after_state ?? null) as { mode?: string; queueId?: string; channel?: string; channelId?: string; ts?: string } | null;
+    if (!after?.mode) {
+      // Pending without a receipt. A queued post is cancelled by run in cancelRun(); a direct post
+      // may or may not have reached Slack and has no ts to retract: never claim it was undone.
+      if (before.mode === 'airlock') return { type: 'noop', note: 'Airlock entry was never confirmed; held posts of the run were cancelled' };
+      throw new RollikeyError('unresolved_intent', `Slack post (snapshot ${snap.id}) may have been delivered but has no receipt; check #${(snap.before_state as { channel?: string }).channel} manually`);
+    }
+    if (after.mode === 'direct') return this.retract(after.channelId ?? after.channel!, after.ts!);
+
+    const { pool, redis } = this.deps;
+    const cancel = await pool.query<{ id: string }>(
+      `UPDATE rollikey_slack_queue SET status = 'cancelled', cancelled_at = now() WHERE id = $1 AND status = 'held' RETURNING id`, [after.queueId]);
+    if (cancel.rowCount) {
+      await delHolds(redis, [slackHoldKey(after.queueId!)], this.deps.log);
+      return { type: 'slack_airlock_cancelled', queueId: after.queueId };
+    }
+    const { rows } = await pool.query<SlackQueueRow & { stale: boolean }>(
+      `SELECT *, COALESCE(releasing_at, created_at) < now() - make_interval(secs => $2) AS stale FROM rollikey_slack_queue WHERE id = $1`,
+      [after.queueId, STALE_RELEASING_SECONDS]);
     const q = rows[0];
     if (!q) return { type: 'noop', note: 'Queue entry missing' };
-    if (q.status === 'held') {
-      await this.deps.pool.query(`UPDATE rollikey_slack_queue SET status = 'cancelled', cancelled_at = now() WHERE id = $1 AND status = 'held'`, [q.id]);
-      await this.deps.redis.del(slackHoldKey(q.id));
-      return { type: 'slack_airlock_cancelled', queueId: q.id };
-    }
     if (q.status === 'cancelled' || q.status === 'failed') return { type: 'slack_airlock_cancelled', queueId: q.id, note: `Message never left the airlock (${q.status})` };
-    if (q.status === 'releasing') throw new RollikeyError('in_flight', 'Slack message is being released right now; retry the revert in a moment');
-    return { ...(await this.retract(q.channel, q.message_ts!)), queueId: q.id, note: 'Already posted; deleted after release' };
+    if (q.status === 'releasing') {
+      if (q.stale) throw new RollikeyError('delivery_unknown', `Slack message ${q.id} has been 'releasing' for over ${STALE_RELEASING_SECONDS}s; delivery outcome unknown, check #${q.channel} manually`);
+      throw new RollikeyError('in_flight', 'Slack message is being released right now; retry the revert in a moment');
+    }
+    if (!q.message_ts) throw new RollikeyError('unresolved_intent', `Slack message ${q.id} is released but has no ts to retract`);
+    return { ...(await this.retract(q.message_channel ?? q.channel, q.message_ts)), queueId: q.id, note: 'Already posted; deleted after release' };
   }
 }

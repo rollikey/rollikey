@@ -2,7 +2,7 @@ import type pg from 'pg';
 import type { Redis } from 'ioredis';
 import type { Transporter } from 'nodemailer';
 import { z } from 'zod';
-import { assertRunId } from './ledger.js';
+import { assertRunId, lockRunXact } from './ledger.js';
 
 export const emailRequestSchema = z
   .object({
@@ -32,6 +32,7 @@ export interface AirlockRow {
   created_at: Date;
   released_at: Date | null;
   cancelled_at: Date | null;
+  releasing_at?: Date | null;
 }
 
 export interface AirlockDeps {
@@ -45,6 +46,30 @@ export interface AirlockDeps {
 
 const MAX_ATTEMPTS = 5;
 export const holdKey = (id: string) => `rollikey:airlock:hold:${id}`;
+/** Redis rejects EX 0: a 0-second hold still gets a 1-second key (release_at stays exact). */
+export const redisHoldSeconds = (holdSeconds: number) => Math.max(1, Math.ceil(holdSeconds));
+/** A row stuck in 'releasing' longer than this is reported as an unknown delivery outcome. */
+export const STALE_RELEASING_SECONDS = 300;
+
+/** Fenced runs never release: shared by the email and Slack worker claims. */
+export const notFencedSql = (table: string) => `NOT EXISTS (SELECT 1 FROM rollikey_runs r WHERE r.run_id = ${table}.run_id)`;
+
+/**
+ * Did SMTP definitively reject the message (so it was certainly not accepted)? A server
+ * response code, or a failure before any connection was made. Everything else (timeouts,
+ * resets mid-DATA) is ambiguous: the message may have been accepted.
+ */
+export function isDefinitiveSmtpFailure(err: unknown): boolean {
+  const e = err as { responseCode?: unknown; code?: unknown };
+  if (typeof e.responseCode === 'number') return true;
+  return typeof e.code === 'string' && ['ECONNREFUSED', 'EDNS', 'ENOTFOUND', 'EAUTH', 'EENVELOPE', 'EMESSAGE'].includes(e.code);
+}
+
+/** Best-effort Redis cleanup: a Redis outage must never abort a Postgres / Stripe rollback. */
+export async function delHolds(redis: Redis, keys: string[], log?: (m: string) => void): Promise<void> {
+  if (keys.length === 0) return;
+  try { await redis.del(...keys); } catch (err) { log?.(`airlock: could not delete Redis hold keys (${(err as Error).message}); rows are already cancelled in Postgres`); }
+}
 
 /**
  * 60-second staging airlock. Every outbound email is written to
@@ -62,6 +87,7 @@ export class Airlock {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      await lockRunXact(client, req.runId); // a fenced (reverted) run cannot queue new mail
       const { rows } = await client.query<AirlockRow>(
         `INSERT INTO rollikey_airlock_queue
            (run_id, status, from_address, to_addresses, subject, text_body, html_body, release_at)
@@ -70,7 +96,7 @@ export class Airlock {
         [req.runId, req.from ?? this.deps.defaultFrom, to, req.subject, req.text ?? null, req.html ?? null, holdSeconds],
       );
       const row = rows[0]!;
-      await redis.set(holdKey(row.id), req.runId, 'EX', holdSeconds);
+      await redis.set(holdKey(row.id), req.runId, 'EX', redisHoldSeconds(holdSeconds));
       await client.query('COMMIT');
       return { status: 'held', id: row.id, runId: row.run_id, releaseAt: row.release_at };
     } catch (err) {
@@ -82,7 +108,7 @@ export class Airlock {
   }
 
   /** Cancel every still-held email of a run. Already-released mail cannot be recalled and is reported. */
-  async cancelRun(runId: string): Promise<{ cancelled: string[]; alreadySent: string[] }> {
+  async cancelRun(runId: string): Promise<{ cancelled: string[]; alreadySent: string[]; inFlight: string[] }> {
     const { pool, redis } = this.deps;
     const { rows } = await pool.query<{ id: string }>(
       `UPDATE rollikey_airlock_queue SET status = 'cancelled', cancelled_at = now()
@@ -90,12 +116,12 @@ export class Airlock {
       [runId],
     );
     const cancelled = rows.map((r) => r.id);
-    if (cancelled.length) await redis.del(...cancelled.map(holdKey));
-    const { rows: sent } = await pool.query<{ id: string }>(
-      `SELECT id FROM rollikey_airlock_queue WHERE run_id = $1 AND status IN ('releasing', 'released') ORDER BY created_at`,
+    await delHolds(redis, cancelled.map(holdKey), this.deps.log);
+    const { rows: sent } = await pool.query<{ id: string; status: string }>(
+      `SELECT id, status FROM rollikey_airlock_queue WHERE run_id = $1 AND status IN ('releasing', 'released') ORDER BY created_at`,
       [runId],
     );
-    return { cancelled, alreadySent: sent.map((r) => r.id) };
+    return { cancelled, alreadySent: sent.map((r) => r.id), inFlight: sent.filter((r) => r.status === 'releasing').map((r) => r.id) };
   }
 
   /** One worker pass: release every due message whose Redis hold has expired. */
@@ -115,35 +141,41 @@ export class Airlock {
   }
 
   /** Operator override: skip the remaining hold and send one held message now. */
-  async releaseNow(id: string): Promise<'released' | 'not_held' | 'send_failed'> {
+  async releaseNow(id: string): Promise<'released' | 'not_held' | 'send_failed' | 'in_flight'> {
     const { rows } = await this.deps.pool.query<{ id: string }>(
       `SELECT id FROM rollikey_airlock_queue WHERE id = $1 AND status = 'held'`,
       [id],
     );
     if (rows.length === 0) return 'not_held';
-    await this.deps.redis.del(holdKey(id));
+    await delHolds(this.deps.redis, [holdKey(id)], this.deps.log);
     const sent = await this.deliver(id);
     if (sent) return 'released';
     const { rows: after } = await this.deps.pool.query<{ status: string }>(
       `SELECT status FROM rollikey_airlock_queue WHERE id = $1`,
       [id],
     );
-    return after[0]?.status === 'released' ? 'released' : after[0]?.status === 'cancelled' ? 'not_held' : 'send_failed';
+    const st = after[0]?.status;
+    return st === 'released' ? 'released' : st === 'cancelled' ? 'not_held' : st === 'releasing' ? 'in_flight' : 'send_failed';
   }
 
-  /** Atomically claim one held message and hand it to SMTP. Returns true when it was sent. */
+  /**
+   * Atomically claim one held message and hand it to SMTP. Returns true when it was sent.
+   * At-most-once: once sendMail() has been invoked, the row never goes back to 'held'
+   * unless SMTP definitively rejected it; an ambiguous outcome stays 'releasing' for review.
+   */
   private async deliver(id: string): Promise<boolean> {
     const { pool, mailer } = this.deps;
-    // Atomic claim: a concurrent cancelRun() and this UPDATE cannot both win.
+    // Atomic claim: a concurrent cancelRun() and this UPDATE cannot both win; fenced runs never release.
     const { rows } = await pool.query<AirlockRow>(
-      `UPDATE rollikey_airlock_queue SET status = 'releasing', attempts = attempts + 1
-        WHERE id = $1 AND status = 'held' RETURNING *`,
+      `UPDATE rollikey_airlock_queue SET status = 'releasing', releasing_at = now(), attempts = attempts + 1
+        WHERE id = $1 AND status = 'held' AND ${notFencedSql('rollikey_airlock_queue')} RETURNING *`,
       [id],
     );
     const msg = rows[0];
     if (!msg) return false;
+    let info: { messageId?: string };
     try {
-      const info = await mailer.sendMail({
+      info = await mailer.sendMail({
         from: msg.from_address,
         to: msg.to_addresses,
         subject: msg.subject,
@@ -151,24 +183,35 @@ export class Airlock {
         ...(msg.html_body !== null ? { html: msg.html_body } : {}),
         headers: { 'X-Rollikey-Run-Id': msg.run_id, 'X-Rollikey-Airlock-Id': msg.id },
       });
-      await pool.query(
-        `UPDATE rollikey_airlock_queue SET status = 'released', released_at = now(), smtp_message_id = $2, error = NULL
-          WHERE id = $1`,
-        [msg.id, info.messageId ?? null],
-      );
-      this.deps.log?.(`airlock: released ${msg.id} (run ${msg.run_id}) to ${msg.to_addresses.join(', ')}`);
-      return true;
     } catch (err) {
-      const giveUp = msg.attempts >= MAX_ATTEMPTS;
-      await pool.query(
-        `UPDATE rollikey_airlock_queue
-            SET status = $2, error = $3, release_at = now() + make_interval(secs => $4)
-          WHERE id = $1`,
-        [msg.id, giveUp ? 'failed' : 'held', (err as Error).message, 10 * msg.attempts],
-      );
-      this.deps.log?.(`airlock: send failed for ${msg.id}: ${(err as Error).message}`);
+      const message = (err as Error).message;
+      if (isDefinitiveSmtpFailure(err)) {
+        const giveUp = msg.attempts >= MAX_ATTEMPTS;
+        await pool.query(
+          `UPDATE rollikey_airlock_queue
+              SET status = $2, error = $3, release_at = now() + make_interval(secs => $4), releasing_at = NULL
+            WHERE id = $1 AND status = 'releasing'`,
+          [msg.id, giveUp ? 'failed' : 'held', message, 10 * msg.attempts],
+        ).catch((e) => this.deps.log?.(`airlock: could not record send failure for ${msg.id}: ${(e as Error).message}`));
+      } else {
+        await pool.query(`UPDATE rollikey_airlock_queue SET error = $2 WHERE id = $1 AND status = 'releasing'`, [msg.id, `delivery outcome unknown: ${message}`])
+          .catch(() => {});
+      }
+      this.deps.log?.(`airlock: send failed for ${msg.id}: ${message}`);
       return false;
     }
+    // Sent. A DB error from here on leaves the row 'releasing'; it is never re-queued.
+    try {
+      await pool.query(
+        `UPDATE rollikey_airlock_queue SET status = 'released', released_at = now(), smtp_message_id = $2, error = NULL
+          WHERE id = $1 AND status = 'releasing'`,
+        [msg.id, info.messageId ?? null],
+      );
+    } catch (err) {
+      this.deps.log?.(`airlock: ${msg.id} was SENT but could not be marked released (${(err as Error).message}); it stays 'releasing'`);
+    }
+    this.deps.log?.(`airlock: released ${msg.id} (run ${msg.run_id}) to ${msg.to_addresses.join(', ')}`);
+    return true;
   }
 
   startWorker(intervalMs = 1000): { stop(): Promise<void> } {

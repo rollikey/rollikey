@@ -244,9 +244,15 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
     }
 
     // ---- LIFO revert, still inside the shadow ----
+    // Only invert forward steps that actually took effect in the shadow (no shadow_error, not skipped).
+    const appliedInShadow = new Set(forward.filter((f) => f.outcome === 'simulated').map((f) => f.seq));
     for (const s of [...snaps].reverse()) {
       const base = { seq: s.seq, actionType: s.action_type, target: s.target };
       if (s.status === 'blocked') continue;
+      if (!appliedInShadow.has(s.seq)) {
+        revert.push({ ...base, outcome: 'skipped_no_state', note: 'Forward step did not take effect in the shadow; nothing to invert.' });
+        continue;
+      }
       if (/^(s3|github|slack)\./.test(s.action_type)) {
         const sim = simulateConnector(s, 'revert');
         revert.push({ ...base, outcome: 'simulated', lines: sim.lines });

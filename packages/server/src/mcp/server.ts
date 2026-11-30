@@ -33,9 +33,73 @@ async function guard(fn: () => Promise<unknown>): Promise<ToolResult> {
   }
 }
 
-export function createMcpServer(sp: Rollikey): McpServer {
-  const server = new McpServer({ name: 'rollikey', version: '0.1.0' }, { capabilities: { tools: {} } });
+/**
+ * Optional deployment guards (all off by default, so every tool stays registered and existing runs behave as before):
+ *   ROLLIKEY_PINNED_RUN_ID        every call is forced into this run (the caller's runId is overwritten)
+ *   ROLLIKEY_HIDE_OPERATOR_TOOLS  "true" hides rollikey_revert and rollikey_stripe_capture_holds from the agent
+ *   ROLLIKEY_MAX_RUN_DOLLARS      cumulative $ an agent may move per run (0/unset = no cap)
+ *   ROLLIKEY_MAX_RUN_ITEMS        cumulative rows/objects/items an agent may touch per run (0/unset = no cap)
+ */
+export interface McpGuards {
+  pinnedRunId?: string;
+  hideOperatorTools: boolean;
+  maxRunCents: number;
+  maxRunItems: number;
+}
+
+export function mcpGuardsFromEnv(env: NodeJS.ProcessEnv = process.env): McpGuards {
+  const num = (name: string): number => {
+    const raw = (env[name] ?? '').trim();
+    if (raw === '') return 0;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) throw new Error(`${name} must be a non-negative number, got "${raw}"`);
+    return n;
+  };
+  const pinned = (env.ROLLIKEY_PINNED_RUN_ID ?? '').trim();
+  if (pinned && !RUN_ID_PATTERN.test(pinned)) throw new Error(`ROLLIKEY_PINNED_RUN_ID must match ${RUN_ID_PATTERN}`);
+  return {
+    ...(pinned ? { pinnedRunId: pinned } : {}),
+    hideOperatorTools: (env.ROLLIKEY_HIDE_OPERATOR_TOOLS ?? '').trim().toLowerCase() === 'true',
+    maxRunCents: Math.round(num('ROLLIKEY_MAX_RUN_DOLLARS') * 100),
+    maxRunItems: Math.floor(num('ROLLIKEY_MAX_RUN_ITEMS')),
+  };
+}
+
+/** Size of one call that is known before it runs: requested cents and number of items named. */
+function estimate(args: Record<string, unknown>): { cents: number; items: number } {
+  const cents = typeof args.amountCents === 'number' ? args.amountCents : 0;
+  const list = [args.numbers, args.keys, args.branches].find(Array.isArray) as unknown[] | undefined;
+  return { cents, items: list ? list.length : 1 };
+}
+
+export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromEnv()): McpServer {
+  const server = new McpServer({ name: 'rollikey', version: '0.1.1' }, { capabilities: { tools: {} } });
   const { maxRows, maxAmountCents } = sp.config.gate;
+
+  /** Pin the run when configured: the caller's runId is overwritten. */
+  const withRun = <A extends { runId: string }>(args: A): A => (guards.pinnedRunId ? { ...args, runId: guards.pinnedRunId } : args);
+  /** Cumulative per-run caps, checked against the ledger before a mutating call. */
+  const capped = async (args: { runId: string } & Record<string, unknown>): Promise<{ status: 'blocked'; runId: string; reason: string; amountCents: number } | null> => {
+    if (!guards.maxRunCents && !guards.maxRunItems) return null;
+    const { rows } = await sp.infra.pool.query<{ cents: string; items: string }>(
+      `SELECT COALESCE(sum(amount_cents), 0) AS cents, COALESCE(sum(rows_affected), 0) AS items
+         FROM rollikey_snapshots WHERE run_id = $1 AND status IN ('applied', 'pending', 'revert_failed')`,
+      [args.runId],
+    );
+    const next = estimate(args);
+    const cents = Number(rows[0]!.cents) + next.cents;
+    const items = Number(rows[0]!.items) + next.items;
+    const reasons: string[] = [];
+    if (guards.maxRunCents && cents > guards.maxRunCents) reasons.push(`run would move $${(cents / 100).toFixed(2)} (cap $${(guards.maxRunCents / 100).toFixed(2)} per run)`);
+    if (guards.maxRunItems && items > guards.maxRunItems) reasons.push(`run would touch ${items} items (cap ${guards.maxRunItems} per run)`);
+    return reasons.length ? { status: 'blocked', runId: args.runId, reason: `Run cap: ${reasons.join('; ')}`, amountCents: next.cents } : null;
+  };
+  /** Mutating tool body: pinned run + run caps, then the engine call. */
+  const mutate = <A extends { runId: string }>(fn: (a: A) => Promise<unknown>) => (args: A) =>
+    guard(async () => {
+      const a = withRun(args);
+      return (await capped(a as A & Record<string, unknown>)) ?? fn(a);
+    });
   const gateNote = `Blocked if it affects more than ${maxRows} rows or moves more than $${maxAmountCents / 100} in one call; the Before State is snapshotted so the run can be reverted.`;
 
   server.registerTool(
@@ -46,7 +110,7 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: updateRequestSchema.extend({ runId }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    (args) => guard(() => sp.updateRows(args)),
+    mutate((args) => sp.updateRows(args)),
   );
 
   server.registerTool(
@@ -57,7 +121,7 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: deleteRequestSchema.extend({ runId }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    (args) => guard(() => sp.deleteRows(args)),
+    mutate((args) => sp.deleteRows(args)),
   );
 
   server.registerTool(
@@ -68,7 +132,7 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: refundRequestSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    (args) => guard(() => sp.refund(args)),
+    mutate((args) => sp.refund(args)),
   );
 
   server.registerTool(
@@ -79,10 +143,10 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: authorizeHoldSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    (args) => guard(() => sp.authorizeHold(args)),
+    mutate((args) => sp.authorizeHold(args)),
   );
 
-  server.registerTool(
+  if (!guards.hideOperatorTools) server.registerTool(
     'rollikey_stripe_capture_holds',
     {
       title: 'Capture the run\'s verified Stripe holds',
@@ -90,7 +154,7 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: captureHoldsSchema.extend({ runId }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
-    ({ runId }) => guard(() => sp.captureHolds(runId)),
+    (args) => guard(() => sp.captureHolds(withRun(args).runId)),
   );
 
   server.registerTool(
@@ -101,7 +165,7 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: emailRequestSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    (args) => guard(() => sp.sendEmail(args)),
+    mutate((args) => sp.sendEmail(args)),
   );
 
 
@@ -116,7 +180,7 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: s3PutRequestSchema.extend({ runId }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    (args) => guard(() => sp.putObject(args)),
+    mutate((args) => sp.putObject(args)),
   );
   server.registerTool(
     'rollikey_s3_delete_objects',
@@ -126,7 +190,7 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: s3DeleteRequestSchema.and(z.object({ runId })),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    (args) => guard(() => sp.deleteObjects(args)),
+    mutate((args) => sp.deleteObjects(args)),
   );
   server.registerTool(
     'rollikey_s3_set_bucket_acl',
@@ -136,7 +200,7 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: s3AclRequestSchema.extend({ runId }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    (args) => guard(() => sp.setBucketAcl(args)),
+    mutate((args) => sp.setBucketAcl(args)),
   );
 
   // ---- GitHub ----
@@ -148,7 +212,7 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: githubUpdateRequestSchema.and(z.object({ runId })),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    (args) => guard(() => sp.updateIssues(args)),
+    mutate((args) => sp.updateIssues(args)),
   );
   server.registerTool(
     'rollikey_github_update_pulls',
@@ -158,7 +222,7 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: githubUpdateRequestSchema.and(z.object({ runId })),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    (args) => guard(() => sp.updatePulls(args)),
+    mutate((args) => sp.updatePulls(args)),
   );
   server.registerTool(
     'rollikey_github_delete_branches',
@@ -168,7 +232,7 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: githubDeleteBranchesSchema.and(z.object({ runId })),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    (args) => guard(() => sp.deleteBranches(args)),
+    mutate((args) => sp.deleteBranches(args)),
   );
 
   // ---- Slack ----
@@ -180,7 +244,7 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: slackPostSchema.extend({ runId }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    (args) => guard(() => sp.slackPost(args)),
+    mutate((args) => sp.slackPost(args)),
   );
   server.registerTool(
     'rollikey_slack_archive_channel',
@@ -190,21 +254,25 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: slackArchiveSchema.extend({ runId }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    (args) => guard(() => sp.slackArchive(args)),
+    mutate((args) => sp.slackArchive(args)),
   );
 
-  server.registerTool(
+  if (!guards.hideOperatorTools) server.registerTool(
     'rollikey_revert',
     {
       title: 'Revert a run',
       description:
-        'Cancel the run\'s held emails and Slack posts, then undo every applied action in strict last-in-first-out order (restore Postgres rows, compensate Stripe refunds, restore S3 objects from the vault, restore GitHub issues/PRs and recreate deleted branches, delete posted Slack messages). Safe to call again; it resumes after a failure.',
-      inputSchema: z.object({ runId }),
+        'Fence the run, cancel its held emails and Slack posts, then undo every applied action in strict last-in-first-out order (restore Postgres rows, compensate Stripe refunds, restore S3 objects from the vault, restore GitHub issues/PRs and recreate deleted branches, delete posted Slack messages). By default (onDrift "halt") it stops for review when a target changed after the agent touched it; pass onDrift "overwrite" to restore anyway. Safe to call again; it resumes after a failure.',
+      inputSchema: z.object({
+        runId,
+        onDrift: z.enum(['halt', 'overwrite']).optional().describe('What to do when live state changed after the agent: "halt" (default) or "overwrite".'),
+      }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
-    ({ runId }) =>
+    (args) =>
       guard(async () => {
-        const report = await sp.revert(runId);
+        const { runId: id, onDrift } = withRun(args);
+        const report = await sp.revert(id, onDrift ? { onDrift } : {});
         return { status: report.complete ? 'reverted' : 'partial', ...report };
       }),
   );
@@ -217,7 +285,7 @@ export function createMcpServer(sp: Rollikey): McpServer {
       inputSchema: z.object({ runId }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    ({ runId }) => guard(() => sp.getRun(runId)),
+    (args) => guard(() => sp.getRun(withRun(args).runId)),
   );
 
   return server;
