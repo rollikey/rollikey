@@ -37,7 +37,7 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@google/genai": "^3.3.0",
+    "@google/genai": "^3.6.1",
     "@modelcontextprotocol/client": "^2.4.0",
     "zod": "^4.6.7"
   },
