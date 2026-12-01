@@ -40,7 +40,7 @@ before(async () => {
   assert.equal(sp.slack.backend, 'sink', 'tests must use the local Slack sink');
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   await createMcpServer(sp).connect(serverSide);
-  client = new Client({ name: 'mcp-tools-test', version: '0.1.2' });
+  client = new Client({ name: 'mcp-tools-test', version: '0.1.3' });
   await client.connect(clientSide);
 });
 after(async () => {

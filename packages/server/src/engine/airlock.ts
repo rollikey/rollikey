@@ -54,12 +54,25 @@ export const STALE_RELEASING_SECONDS = 300;
 /** Fenced runs never release: shared by the email and Slack worker claims. */
 export const notFencedSql = (table: string) => `NOT EXISTS (SELECT 1 FROM rollikey_runs r WHERE r.run_id = ${table}.run_id)`;
 
+/** SMTP answered, but accepted none of the recipients (every one was rejected): nothing was sent. */
+export class SmtpRejectedError extends Error {
+  constructor(readonly rejected: string[]) {
+    super(`SMTP rejected every recipient (${rejected.join(', ')})`);
+    this.name = 'SmtpRejectedError';
+  }
+}
+
+/** Nodemailer reports recipients as strings or { address } objects. */
+const addressList = (v: unknown): string[] =>
+  Array.isArray(v) ? v.map((a) => (typeof a === 'string' ? a : String((a as { address?: unknown })?.address ?? a))) : [];
+
 /**
  * Did SMTP definitively reject the message (so it was certainly not accepted)? A server
  * response code, or a failure before any connection was made. Everything else (timeouts,
  * resets mid-DATA) is ambiguous: the message may have been accepted.
  */
 export function isDefinitiveSmtpFailure(err: unknown): boolean {
+  if (err instanceof SmtpRejectedError) return true;
   const e = err as { responseCode?: unknown; code?: unknown };
   if (typeof e.responseCode === 'number') return true;
   return typeof e.code === 'string' && ['ECONNREFUSED', 'EDNS', 'ENOTFOUND', 'EAUTH', 'EENVELOPE', 'EMESSAGE'].includes(e.code);
@@ -175,7 +188,8 @@ export class Airlock {
     );
     const msg = rows[0];
     if (!msg) return false;
-    let info: { messageId?: string };
+    let info: { messageId?: string; accepted?: unknown; rejected?: unknown };
+    let partiallyRejected: string[] = [];
     try {
       info = await mailer.sendMail({
         from: msg.from_address,
@@ -185,6 +199,12 @@ export class Airlock {
         ...(msg.html_body !== null ? { html: msg.html_body } : {}),
         headers: { 'X-Rollikey-Run-Id': msg.run_id, 'X-Rollikey-Airlock-Id': msg.id },
       });
+      // The server answered per recipient: none accepted means nothing was sent (definitive);
+      // some accepted means it WAS sent, and the rejected addresses are recorded on the row.
+      const accepted = addressList(info.accepted);
+      const rejected = addressList(info.rejected);
+      if (accepted.length === 0 && rejected.length > 0) throw new SmtpRejectedError(rejected);
+      partiallyRejected = rejected;
     } catch (err) {
       const message = (err as Error).message;
       if (isDefinitiveSmtpFailure(err)) {
@@ -208,9 +228,9 @@ export class Airlock {
     // Sent. A DB error from here on leaves the row 'releasing'; it is never re-queued.
     try {
       await pool.query(
-        `UPDATE rollikey_airlock_queue SET status = 'released', released_at = now(), smtp_message_id = $2, error = NULL
+        `UPDATE rollikey_airlock_queue SET status = 'released', released_at = now(), smtp_message_id = $2, error = $3
           WHERE id = $1 AND status = 'releasing'`,
-        [msg.id, info.messageId ?? null],
+        [msg.id, info.messageId ?? null, partiallyRejected.length ? `SMTP rejected recipient(s): ${partiallyRejected.join(', ')}` : null],
       );
     } catch (err) {
       this.deps.log?.(`airlock: ${msg.id} was SENT but could not be marked released (${(err as Error).message}); it stays 'releasing'`);

@@ -74,24 +74,29 @@ export function createGitHubSandbox(pool: pg.Pool): Server {
       if ((g = /^(issues|pulls)\/(\d+)$/.exec(rest))) {
         const kind = g[1] === 'pulls' ? 'pull' : 'issue';
         const number = Number(g[2]);
-        const get = async () => (await pool.query('SELECT * FROM sandbox_gh_items WHERE repo=$1 AND number=$2', [repo, number])).rows[0];
-        const row = await get();
         // GitHub serves PRs through the issues endpoints too.
-        if (!row || (g[1] === 'pulls' && row.kind !== 'pull')) return send(404, { message: 'Not Found' });
-        if (req.method === 'GET') return send(200, issueJson(row, repo));
+        const kindSql = g[1] === 'pulls' ? ` AND kind = 'pull'` : '';
+        if (req.method === 'GET') {
+          const row = (await pool.query(`SELECT * FROM sandbox_gh_items WHERE repo=$1 AND number=$2${kindSql}`, [repo, number])).rows[0];
+          return row ? send(200, issueJson(row, repo)) : send(404, { message: 'Not Found' });
+        }
         if (req.method === 'PATCH') {
+          if ('state' in body && !['open', 'closed'].includes(body.state)) return send(422, { message: 'Validation Failed' });
           const sets: string[] = [];
           const vals: unknown[] = [repo, number];
           const add = (col: string, v: unknown) => { vals.push(v); sets.push(`${col} = $${vals.length}`); };
           if ('title' in body) add('title', body.title);
           if ('body' in body) add('body', body.body);
-          if ('state' in body) { if (!['open', 'closed'].includes(body.state)) return send(422, { message: 'Validation Failed' }); add('state', body.state); }
+          if ('state' in body) add('state', body.state);
           if ('labels' in body) add('labels', JSON.stringify(body.labels));
           if ('assignees' in body) add('assignees', JSON.stringify(body.assignees));
           if ('milestone' in body) add('milestone', body.milestone);
-          if ('base' in body && row.kind === 'pull') add('base', body.base);
-          if (sets.length) await pool.query(`UPDATE sandbox_gh_items SET ${sets.join(', ')}, updated_at = now() WHERE repo=$1 AND number=$2`, vals);
-          return send(200, issueJson(await get(), repo));
+          if ('base' in body) { vals.push(body.base); sets.push(`base = CASE WHEN kind = 'pull' THEN $${vals.length} ELSE base END`); }
+          // One atomic statement: the response is exactly the row this PATCH produced, never a
+          // separate read that could observe a concurrent edit.
+          const { rows } = await pool.query(
+            `UPDATE sandbox_gh_items SET ${[...sets, 'updated_at = now()'].join(', ')} WHERE repo=$1 AND number=$2${kindSql} RETURNING *`, vals);
+          return rows[0] ? send(200, issueJson(rows[0], repo)) : send(404, { message: 'Not Found' });
         }
         void kind;
         return send(405, { message: 'Method Not Allowed' });

@@ -1,7 +1,7 @@
 import type pg from 'pg';
 import { z } from 'zod';
 import {
-  RollikeyError, assertRunId, completeAction, evaluateBulk, noteActionError, recordAction, type RestoreOptions, type SnapshotRow,
+  RollikeyError, assertRunId, completeAction, evaluateBulk, failAction, noteActionError, recordAction, rethrowLate, type RestoreOptions, type SnapshotRow,
 } from './ledger.js';
 
 const nameRe = /^[A-Za-z0-9_.-]{1,100}$/;
@@ -74,7 +74,31 @@ export class GitHubError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
+/** The items / branches a partially failed call actually sent (null: not a partial receipt). */
+function attemptedOf(afterState: unknown): Set<number | string> | null {
+  const a = afterState as { partial?: boolean; attempted?: (number | string)[] } | null;
+  return a?.partial === true && Array.isArray(a.attempted) ? new Set(a.attempted) : null;
+}
+
+/**
+ * A definitive client rejection: HTTP 4xx other than 408 (Request Timeout) / 429 (Too Many Requests).
+ * GitHub applied nothing. fetch() never retries, so the status answers the only request sent.
+ */
+export const isDefinitiveGitHubRejection = (err: unknown): boolean =>
+  err instanceof GitHubError && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429;
+const isLateSideEffect = (err: unknown) => err instanceof RollikeyError && err.code === 'late_side_effect';
+
+/**
+ * The failing request of a batch may still be applied by GitHub after we gave up on it: a timeout or
+ * network error, a 408 / 429 or a 5xx. A partial receipt records this (inFlight: true) so revert()
+ * holds LIFO on the row for the in-flight window. A definitive 4xx, or a 2xx whose body was
+ * unusable (the request already completed), is not in flight.
+ */
+const mayStillLand = (err: unknown): boolean => !(err instanceof RollikeyError) && !isDefinitiveGitHubRejection(err);
+
 const encPath = (p: string) => p.split('/').map(encodeURIComponent).join('/');
+/** No GitHub request may hang a run (or a revert holding its lock) indefinitely. */
+const GITHUB_TIMEOUT_MS = 30_000;
 
 /** GitHub connector. Same REST code path for live GitHub and the offline sandbox. */
 export class GitHubProxy {
@@ -101,22 +125,51 @@ export class GitHubProxy {
         ...(this.deps.token ? { authorization: `Bearer ${this.deps.token}` } : {}),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
     });
     if (res.status === 204) return undefined as T;
-    const json = (await res.json().catch(() => ({}))) as { message?: string };
-    if (!res.ok) throw new GitHubError(res.status, `GitHub ${method} ${path}: ${res.status} ${json.message ?? ''}`.trim());
+    const text = await res.text();
+    let json: unknown;
+    try {
+      json = text === '' ? undefined : JSON.parse(text);
+    } catch {
+      json = undefined;
+    }
+    if (!res.ok) throw new GitHubError(res.status, `GitHub ${method} ${path}: ${res.status} ${(json as { message?: string } | undefined)?.message ?? ''}`.trim());
+    // A 2xx whose body is not JSON (a proxy page, a truncated response) is never treated as an
+    // empty success: the caller cannot tell what GitHub did.
+    if (json === undefined || json === null || typeof json !== 'object') {
+      throw new RollikeyError('invalid_github_response', `GitHub ${method} ${path} returned HTTP ${res.status} without a parseable JSON body`);
+    }
     return json as T;
   }
 
   /** Public so drills / tests can read live state straight from the (sandbox) API. */
   async readItem(repo: string, number: number, kind: 'issue' | 'pull'): Promise<ItemState> {
-    return this.toItem(await this.api<any>('GET', repo, `${kind === 'pull' ? 'pulls' : 'issues'}/${number}`), kind);
+    const j = await this.api<unknown>('GET', repo, `${kind === 'pull' ? 'pulls' : 'issues'}/${number}`);
+    return this.toItem(j, kind, number, 'invalid_github_response', `GET of ${kind} #${number} in ${repo}`);
   }
-  private toItem(j: any, kind: 'issue' | 'pull'): ItemState {
+
+  /**
+   * An Issue / PR payload, validated field by field: the Before State, every receipt and every
+   * drift check are built from it, so a missing or mistyped field is an error, never a default
+   * (an absent "labels" read as [] would make a revert strip every label).
+   */
+  private toItem(j: unknown, kind: 'issue' | 'pull', number: number, code: 'invalid_github_response' | 'receipt_missing', what: string): ItemState {
+    const raw = (j !== null && typeof j === 'object' ? j : {}) as Record<string, unknown>;
+    const bad = (why: string) => new RollikeyError(code, `GitHub returned an invalid item for the ${what}: ${why}`);
+    // Keyed by number: it must be the item asked for.
+    if (!Number.isSafeInteger(raw.number) || raw.number !== number) throw bad('no valid "number"');
+    if (typeof raw.title !== 'string') throw bad('"title" is not a string');
+    if (typeof raw.state !== 'string') throw bad('"state" is not a string');
+    if (!('body' in raw) || (raw.body !== null && typeof raw.body !== 'string')) throw bad('"body" is missing or not a string / null');
+    if (!Array.isArray(raw.labels)) throw bad('"labels" is not an array');
+    const labels = raw.labels.map((l) => (typeof l === 'string' ? l : (l as { name?: unknown } | null)?.name));
+    if (labels.some((l) => typeof l !== 'string')) throw bad('a label has no name');
+    const base = (raw.base as { ref?: unknown } | null | undefined)?.ref;
     return {
-      number: j.number, title: j.title, body: j.body ?? null, state: j.state,
-      labels: (j.labels ?? []).map((l: any) => (typeof l === 'string' ? l : l.name)),
-      ...(kind === 'pull' ? { base: j.base?.ref } : {}),
+      number, title: raw.title, body: raw.body as string | null, state: raw.state, labels: labels as string[],
+      ...(kind === 'pull' ? { base: typeof base === 'string' ? base : undefined } : {}),
     };
   }
   async readBranch(repo: string, name: string): Promise<BranchState | null> {
@@ -149,20 +202,45 @@ export class GitHubProxy {
     const items: ItemState[] = [];
     for (const n of numbers) items.push(await this.readItem(repo, n, kind));
     const snap = await recordAction(this.deps.pool, { runId: req.runId, actionType, target: repo, status: 'pending', request: req, beforeState: { repo, kind, items }, rowsAffected: items.length, amountCents: 0 });
-    // Exact receipts: every item we PATCHed, exactly as GitHub returned it in the PATCH response
-    // (no follow-up GET, which could observe someone else's edit made in between).
+    // Exact receipts: every item we PATCHed, exactly as GitHub returned it in the PATCH response.
+    // Never a follow-up GET (it could observe someone else's edit made in between): a 2xx without a
+    // parseable item is an error, and the row stays 'pending' so revert() works from before_state.
     const done: ItemState[] = [];
+    const attempted: number[] = []; // items whose PATCH was actually sent
     const fields = Object.keys(req.patch);
     try {
       for (const n of numbers) {
-        const res = await this.api<any>('PATCH', repo, `${kind === 'pull' ? 'pulls' : 'issues'}/${n}`, req.patch);
-        done.push(res && typeof res === 'object' && typeof res.number === 'number' ? this.toItem(res, kind) : await this.readItem(repo, n, kind));
+        attempted.push(n);
+        const res = await this.api<unknown>('PATCH', repo, `${kind === 'pull' ? 'pulls' : 'issues'}/${n}`, req.patch);
+        done.push(this.toItem(res, kind, n, 'receipt_missing', `PATCH of #${n} in ${repo} (accepted; outcome unconfirmed)`));
       }
-      await completeAction(this.deps.pool, snap.id, { repo, kind, fields, items: done });
-      return { status: 'applied', runId: req.runId, seq: snap.seq, snapshotId: snap.id, repo, items: done.length, numbers, amountCents: 0 };
     } catch (err) {
-      // Partial progress stays 'pending' so revert() restores everything from before_state.
-      await noteActionError(this.deps.pool, snap.id, (err as Error).message, { repo, kind, fields, items: done });
+      await this.callFailed(snap.id, err, done.length ? { repo, kind, fields, items: done, attempted, inFlight: mayStillLand(err), partial: true } : undefined);
+      throw err;
+    }
+    await this.complete(snap.id, { repo, kind, fields, items: done });
+    return { status: 'applied', runId: req.runId, seq: snap.seq, snapshotId: snap.id, repo, items: done.length, numbers, amountCents: 0 };
+  }
+
+  /**
+   * A GitHub call threw. Nothing completed + a definitive 4xx: GitHub applied nothing, the row becomes
+   * 'failed' (revert() skips it). Nothing completed + timeout / network / 408 / 429 / 5xx / unparseable
+   * 2xx: the row stays 'pending' with no receipt, so revert() holds LIFO on it while it may be in
+   * flight. Partial progress: the completed items and the attempted ones are stored as the receipt.
+   */
+  private async callFailed(snapshotId: string, err: unknown, receipt?: Record<string, unknown>): Promise<void> {
+    const message = (err as Error).message;
+    if (receipt === undefined && isDefinitiveGitHubRejection(err)) await failAction(this.deps.pool, snapshotId, message);
+    else await noteActionError(this.deps.pool, snapshotId, message, receipt);
+  }
+
+  /** Every call succeeded: a late side effect is rethrown as is; any other ledger error keeps the receipt. */
+  private async complete(snapshotId: string, receipt: Record<string, unknown>): Promise<void> {
+    try {
+      await completeAction(this.deps.pool, snapshotId, receipt);
+    } catch (err) {
+      if (isLateSideEffect(err)) throw err;
+      await noteActionError(this.deps.pool, snapshotId, (err as Error).message, receipt).catch(rethrowLate);
       throw err;
     }
   }
@@ -189,28 +267,34 @@ export class GitHubProxy {
     if (prot.length) return blockedWith(`Protected-branch gate: refusing to delete protected branch${prot.length > 1 ? 'es' : ''} ${prot.map((b) => `"${b.name}"`).join(', ')}`);
     const snap = await recordAction(this.deps.pool, { runId: req.runId, actionType: 'github.branch_delete', target: repo, status: 'pending', request: req, beforeState: { repo, branches: states }, rowsAffected: states.length, amountCents: 0 });
     const deleted: string[] = [];
+    const attempted: string[] = []; // branches whose DELETE was actually sent
     try {
       for (const b of states) {
+        attempted.push(b.name);
         await this.api('DELETE', repo, `git/refs/heads/${encPath(b.name)}`);
         deleted.push(b.name);
       }
-      await completeAction(this.deps.pool, snap.id, { repo, deleted });
-      return { status: 'applied', runId: req.runId, seq: snap.seq, snapshotId: snap.id, repo, items: deleted.length, branches: deleted, amountCents: 0 };
     } catch (err) {
-      await noteActionError(this.deps.pool, snap.id, (err as Error).message, { repo, deleted });
+      await this.callFailed(snap.id, err, deleted.length ? { repo, deleted, attempted, inFlight: mayStillLand(err), partial: true } : undefined);
       throw err;
     }
+    await this.complete(snap.id, { repo, deleted });
+    return { status: 'applied', runId: req.runId, seq: snap.seq, snapshotId: snap.id, repo, items: deleted.length, branches: deleted, amountCents: 0 };
   }
 
   // ---- inverse used by revert() ----------------------------------------------------------------
   async restore(snap: SnapshotRow, opts: RestoreOptions = { onDrift: 'halt' }): Promise<Record<string, unknown>> {
     if (snap.action_type === 'github.branch_delete') {
       const before = snap.before_state as { repo: string; branches: BranchState[] };
+      const attempted = attemptedOf(snap.after_state);
       const todo: BranchState[] = [];
       const alreadyPresent: string[] = [];
+      const notAttempted: string[] = [];
       // Check every branch before creating any.
       for (const b of [...before.branches].reverse()) {
         assertValidBranchName(b.name);
+        // Partial call: a DELETE that was never sent did not remove this branch; not the agent's to recreate.
+        if (attempted && !attempted.has(b.name)) { notAttempted.push(b.name); continue; }
         const cur = await this.readBranch(before.repo, b.name);
         if (!cur) { todo.push(b); continue; }
         if (cur.sha !== b.sha) {
@@ -231,7 +315,7 @@ export class GitHubProxy {
         }
         recreated.push(`${b.name}@${b.sha.slice(0, 7)}`);
       }
-      return { type: 'branches_recreated', repo: before.repo, recreated, alreadyPresent };
+      return { type: 'branches_recreated', repo: before.repo, recreated, alreadyPresent, ...(notAttempted.length ? { notAttempted } : {}) };
     }
 
     const before = snap.before_state as { repo: string; kind: 'issue' | 'pull'; items: ItemState[] };
@@ -239,11 +323,15 @@ export class GitHubProxy {
     const patch = ((snap.request ?? {}) as { patch?: Partial<ItemState> }).patch ?? {};
     const fields = (Object.keys(patch) as PatchField[]).filter((f) => f !== 'base' || before.kind === 'pull');
     const receipts = new Map((after?.items ?? []).map((it) => [it.number, it]));
+    const attempted = attemptedOf(snap.after_state);
+    const notAttempted: number[] = [];
     const path = (n: number) => `${before.kind === 'pull' ? 'pulls' : 'issues'}/${n}`;
 
     // Pass 1: compare ONLY the patched fields of each live item, before any PATCH.
     const plan: { it: ItemState; action: 'restore' | 'skip'; drift: boolean }[] = [];
     for (const it of [...before.items].reverse()) {
+      // Partial call: a PATCH that was never sent did not touch this item; leave it exactly as it is.
+      if (attempted && !attempted.has(it.number)) { notAttempted.push(it.number); continue; }
       const live = await this.readItem(before.repo, it.number, before.kind);
       // Expected post-agent value: the exact receipt, or (unconfirmed partial call) the patch itself.
       const expected: Partial<ItemState> = receipts.get(it.number) ?? { ...it, ...patch };
@@ -272,6 +360,7 @@ export class GitHubProxy {
     }
     return {
       type: before.kind === 'pull' ? 'pulls_restored' : 'issues_restored', repo: before.repo, fields, restored, unchanged, drifted,
+      ...(notAttempted.length ? { notAttempted } : {}),
       ...(drifted.length ? { overwritten: true } : {}),
     };
   }

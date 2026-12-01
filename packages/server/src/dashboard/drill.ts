@@ -168,11 +168,13 @@ export class DrillManager {
   private async runScripted(d: Drill) {
     const { sp } = this;
     const stripe = sp.infra.stripe!;
+    // Connect mode: fixtures live on the connected account, like every call the proxy makes.
+    const scope = sp.config.stripeConnect.account ? { stripeAccount: sp.config.stripeConnect.account } : undefined;
     const runId = `drill_${Date.now()}`;
     this.setRun(d, runId);
     d.status = 'running';
     this.log(d, 'info', `Scripted chaos agent, run ${runId}. Creating a $1,000 Stripe test charge…`);
-    const sc = await stripe.customers.create({ name: 'Chaos Drill Customer', description: runId });
+    const sc = await stripe.customers.create({ name: 'Chaos Drill Customer', description: runId }, scope);
     const pi = await stripe.paymentIntents.create({
       amount: 100_000,
       currency: 'usd',
@@ -181,7 +183,7 @@ export class DrillManager {
       setup_future_usage: 'off_session',
       confirm: true,
       automatic_payment_methods: { enabled: true, allow_redirects: 'never' },
-    });
+    }, scope);
     this.log(d, 'ok', `Stripe test charge ready: ${pi.id}`);
     await sleep(PACE_MS / 2);
 

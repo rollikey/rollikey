@@ -46,15 +46,17 @@ export async function runFiveToolDrill(sp: Rollikey, opts: FiveToolOptions = {})
   const branch = `feature/chaos-${Date.now()}`;
   const branchSha = 'c'.repeat(40);
   const pool = sp.infra.pool;
+  // Connect mode: fixtures live on the connected account, like every call the proxy makes.
+  const scope = sp.config.stripeConnect.account ? { stripeAccount: sp.config.stripeConnect.account } : undefined;
   const row = async () => (await pool.query('SELECT to_jsonb(c) AS r FROM customers c WHERE id = $1', [CUSTOMER_ID])).rows[0]?.r ?? null;
   const objExists = (k: string) => s3.send(new HeadObjectCommand({ Bucket: bucket, Key: k })).then(() => true, () => false);
 
   log('info', `5-tool drill, run ${runId}. Creating fixtures (Stripe test charge, S3 object, GitHub branch)…`);
-  const sc = await stripe.customers.create({ name: 'Chaos Drill Customer', description: runId });
+  const sc = await stripe.customers.create({ name: 'Chaos Drill Customer', description: runId }, scope);
   const pi = await stripe.paymentIntents.create({
     amount: 100_000, currency: 'usd', customer: sc.id, payment_method: 'pm_card_visa', setup_future_usage: 'off_session',
     confirm: true, automatic_payment_methods: { enabled: true, allow_redirects: 'never' },
-  });
+  }, scope);
   const cfgBody = JSON.stringify({ feature_flags: { checkout_v2: false }, rev: 1 });
   await s3.send(new PutObjectCommand({ Bucket: bucket, Key: cfgKey, Body: cfgBody, ContentType: 'application/json', Metadata: { owner: 'platform', rev: '1' } }));
   await sp.github.createBranch(repo, branch, branchSha);
@@ -114,7 +116,7 @@ export async function runFiveToolDrill(sp: Rollikey, opts: FiveToolOptions = {})
   const brNow = await sp.github.readBranch(repo, branch);
   const stripeStep = rep.steps.find((s) => s.actionType === 'stripe.refund');
   const recharge = (stripeStep?.compensation as { paymentIntentId?: string; type?: string } | undefined);
-  const rechargePi = recharge?.paymentIntentId ? await stripe.paymentIntents.retrieve(recharge.paymentIntentId) : null;
+  const rechargePi = recharge?.paymentIntentId ? await stripe.paymentIntents.retrieve(recharge.paymentIntentId, undefined, scope) : null;
   const sinkLive = (await pool.query('SELECT count(*)::int AS n FROM rollikey_slack_sink WHERE run_id = $1 AND NOT deleted', [runId])).rows[0].n;
   const slackQ = await sp.slack.listRun(runId);
   const mailQ = await sp.airlock.listRun(runId);

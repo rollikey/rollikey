@@ -152,6 +152,10 @@ export interface S3PutInput {
   encoding?: 'utf8' | 'base64';
   bucket?: string;
   contentType?: string;
+  cacheControl?: string;
+  contentDisposition?: string;
+  contentEncoding?: string;
+  contentLanguage?: string;
   metadata?: Record<string, string>;
 }
 export type S3DeleteInput = { bucket?: string } & ({ keys: string[]; prefix?: never } | { prefix: string; keys?: never });
@@ -212,7 +216,7 @@ export class RollikeyClient {
   ) {}
 
   static async connect(transport: Transport, opts: RollikeyClientOptions = {}): Promise<RollikeyClient> {
-    const client = new Client({ name: 'rollikey-sdk', version: '0.1.2' });
+    const client = new Client({ name: 'rollikey-sdk', version: '0.1.3' });
     await client.connect(transport);
     return new RollikeyClient(client, { throwOnBlocked: opts.throwOnBlocked ?? true });
   }

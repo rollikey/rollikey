@@ -94,7 +94,9 @@ async function main() {
 
 async function stripeDemo(runId: string) {
   const stripe = sp.infra.stripe!;
-  const customer = await stripe.customers.create({ name: 'Rollikey Demo', description: runId });
+  // Connect mode: fixtures live on the connected account, like every call the proxy makes.
+  const scope = sp.config.stripeConnect.account ? { stripeAccount: sp.config.stripeConnect.account } : undefined;
+  const customer = await stripe.customers.create({ name: 'Rollikey Demo', description: runId }, scope);
   const pi = await stripe.paymentIntents.create({
     amount: 250_000,
     currency: 'usd',
@@ -103,7 +105,7 @@ async function stripeDemo(runId: string) {
     setup_future_usage: 'off_session',
     confirm: true,
     automatic_payment_methods: { enabled: true, allow_redirects: 'never' },
-  });
+  }, scope);
   const big = await sp.refund({ runId, paymentIntentId: pi.id });
   console.log(`9. full $2,500 refund → ${big.status}`);
   assert.equal(big.status, 'blocked');

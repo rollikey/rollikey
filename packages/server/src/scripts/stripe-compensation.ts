@@ -9,10 +9,12 @@ import { createRollikey } from '../engine/index.js';
 const sp = createRollikey({ log: () => {} });
 const stripe = sp.infra.stripe;
 if (!stripe) throw new Error('STRIPE_SECRET_KEY is not set');
+// Connect mode: fixtures live on the connected account, like every call the proxy makes.
+const scope = sp.config.stripeConnect.account ? { stripeAccount: sp.config.stripeConnect.account } : undefined;
 
 try {
   const runId = `stripe_comp_${Date.now()}`;
-  const customer = await stripe.customers.create({ name: 'Rollikey Compensation Test', description: runId });
+  const customer = await stripe.customers.create({ name: 'Rollikey Compensation Test', description: runId }, scope);
   const pi = await stripe.paymentIntents.create({
     amount: 100_000,
     currency: 'usd',
@@ -21,13 +23,13 @@ try {
     setup_future_usage: 'off_session',
     confirm: true,
     automatic_payment_methods: { enabled: true, allow_redirects: 'never' },
-  });
+  }, scope);
   assert.equal(pi.status, 'succeeded');
   console.log(`seeded customer ${customer.id}, charge PI ${pi.id} ($1,000.00, ${pi.status})`);
 
   const refund = await sp.refund({ runId, paymentIntentId: pi.id, amountCents: 50_000 });
   assert.equal(refund.status, 'applied');
-  const afterRefund = await stripe.charges.retrieve(String(pi.latest_charge));
+  const afterRefund = await stripe.charges.retrieve(String(pi.latest_charge), undefined, scope);
   console.log(
     `refund via proxy: ${refund.status} $${refund.amountCents / 100} (${refund.status === 'applied' ? refund.refundId : ''}); charge amount_refunded=${afterRefund.amount_refunded}`,
   );
@@ -42,13 +44,13 @@ try {
 
   const comp = step.compensation as Record<string, any>;
   if (comp.type === 'recharged') {
-    const re = await stripe.paymentIntents.retrieve(comp.paymentIntentId);
+    const re = await stripe.paymentIntents.retrieve(comp.paymentIntentId, undefined, scope);
     assert.equal(re.status, 'succeeded');
     assert.equal(re.amount, 50_000);
     assert.equal(re.customer, customer.id);
     console.log(`verified in Stripe: compensating PI ${re.id} succeeded for $${re.amount / 100}`);
   } else {
-    const r = await stripe.refunds.retrieve(String(comp.refundId));
+    const r = await stripe.refunds.retrieve(String(comp.refundId), undefined, scope);
     assert.equal(r.status, 'canceled');
     console.log(`verified in Stripe: refund ${r.id} status=${r.status}`);
   }

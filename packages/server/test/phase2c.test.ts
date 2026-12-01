@@ -92,7 +92,8 @@ describe('Stripe auth-hold (manual capture)', () => {
   it('hosted Connect mode takes the bps fee on capture only, on the connected account', async () => {
     const fake = new FakeStripe();
     const sp = make(fake, { feeBps: 50, account: 'acct_test123' });
-    const pay = fake.seedPayment(50_000);
+    // The customer and card live on the connected account (FakeStripe scopes customers per account).
+    const pay = fake.seedPayment(50_000, undefined, 'acct_test123');
     const runId = rid('fee');
     const h = await sp.authorizeHold({ runId, amountCents: 24_900, customerId: pay.pi.customer, paymentMethodId: pay.pi.payment_method });
     assert.equal(h.status === 'applied' && h.feeCents, 124);

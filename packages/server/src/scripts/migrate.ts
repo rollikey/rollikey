@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import pg from 'pg';
 import { config } from '../config.js';
 
@@ -37,7 +37,8 @@ export async function migrate(pool: pg.Pool): Promise<string[]> {
   return applied;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+// Compared as file URLs, so the CLI check holds on Windows and for paths with spaces.
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const pool = new pg.Pool({ connectionString: config.databaseUrl });
   migrate(pool)
     .then((applied) => console.log(applied.length ? `Applied: ${applied.join(', ')}` : 'Already up to date.'))

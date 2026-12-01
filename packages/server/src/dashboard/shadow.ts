@@ -1,7 +1,7 @@
 import type pg from 'pg';
 import { config } from '../config.js';
 import { RollikeyError, assertRunId, type SnapshotRow } from '../engine/ledger.js';
-import { TableCatalog, quoteIdent } from '../engine/postgres.js';
+import { TableCatalog, groupBySignature, qualified, quoteIdent } from '../engine/postgres.js';
 
 type Row = Record<string, unknown>;
 
@@ -40,6 +40,69 @@ export interface ShadowReport {
   revert: ShadowStep[];
   /** True when LIFO revert inside the shadow restored the exact cloned Before State. */
   identicalAfterRevert: boolean;
+  /** Set when a deferred constraint failed once every constraint was forced to check (SET CONSTRAINTS ALL IMMEDIATE). */
+  constraintError?: string;
+}
+
+const FK_ACTION: Record<string, string> = { a: 'NO ACTION', r: 'RESTRICT', c: 'CASCADE', n: 'SET NULL', d: 'SET DEFAULT' };
+interface SelfFk { name: string; cols: string[]; refCols: string[]; upd: string; del: string; match: string; deferrable: boolean; deferred: boolean }
+
+/**
+ * Give a shadow table the live table's constraint semantics that CREATE TABLE ... LIKE does not
+ * copy: the DEFERRABLE / INITIALLY DEFERRED flags of PRIMARY KEY / UNIQUE constraints (they decide
+ * whether a multi-row UPDATE may swap unique values), re-created from the live definition.
+ */
+async function copyDeferrableKeys(client: pg.PoolClient, liveOid: number, shadow: string): Promise<void> {
+  const { rows: live } = await client.query<{ contype: string; def: string; cols: string[]; deferrable: boolean; deferred: boolean }>(
+    `SELECT c.contype::text AS contype, pg_get_constraintdef(c.oid) AS def, c.condeferrable AS deferrable, c.condeferred AS deferred,
+            ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY AS k(n, o) JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.n ORDER BY k.o) AS cols
+       FROM pg_constraint c WHERE c.conrelid = $1::oid AND c.contype IN ('p', 'u') AND c.condeferrable`,
+    [liveOid],
+  );
+  for (const k of live) {
+    const { rows: mine } = await client.query<{ conname: string; deferrable: boolean; deferred: boolean }>(
+      `SELECT c.conname, c.condeferrable AS deferrable, c.condeferred AS deferred FROM pg_constraint c
+        WHERE c.conrelid = $1::regclass AND c.contype = $2
+          AND ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY AS k(n, o) JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.n ORDER BY k.o) = $3::text[]`,
+      [shadow, k.contype, k.cols],
+    );
+    const m = mine[0];
+    if (m && m.deferrable === k.deferrable && m.deferred === k.deferred) continue;
+    if (m) await client.query(`ALTER TABLE ${shadow} DROP CONSTRAINT ${quoteIdent(m.conname)}`);
+    await client.query(`ALTER TABLE ${shadow} ADD ${k.def}`); // e.g. UNIQUE (email) DEFERRABLE INITIALLY IMMEDIATE
+  }
+}
+
+/** Self-referencing foreign keys of the live table (parent_id -> id and the like). */
+async function selfForeignKeys(client: pg.PoolClient, liveOid: number): Promise<SelfFk[]> {
+  const names = (col: string) => `ARRAY(SELECT a.attname::text FROM unnest(c.${col}) WITH ORDINALITY AS k(n, o) JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.n ORDER BY k.o)`;
+  const { rows } = await client.query<SelfFk>(
+    `SELECT c.conname AS name, ${names('conkey')} AS cols, ${names('confkey')} AS "refCols",
+            c.confupdtype::text AS upd, c.confdeltype::text AS del, c.confmatchtype::text AS match,
+            c.condeferrable AS deferrable, c.condeferred AS deferred
+       FROM pg_constraint c WHERE c.conrelid = $1::oid AND c.confrelid = $1::oid AND c.contype = 'f' ORDER BY c.conname`,
+    [liveOid],
+  );
+  return rows;
+}
+
+/** Foreign keys between a run table and another table (in either direction). */
+interface CrossFk { name: string; childOid: number; parentOid: number; child: string; parent: string; cols: string[]; refCols: string[]; upd: string; del: string; match: string }
+
+async function crossTableForeignKeys(client: pg.PoolClient, oids: number[]): Promise<CrossFk[]> {
+  if (oids.length === 0) return [];
+  const names = (col: string, rel: string) => `ARRAY(SELECT a.attname::text FROM unnest(c.${col}) WITH ORDINALITY AS k(n, o) JOIN pg_attribute a ON a.attrelid = c.${rel} AND a.attnum = k.n ORDER BY k.o)`;
+  const { rows } = await client.query<CrossFk>(
+    `SELECT c.conname AS name, c.conrelid::int8 AS "childOid", c.confrelid::int8 AS "parentOid",
+            c.conrelid::regclass::text AS child, c.confrelid::regclass::text AS parent,
+            ${names('conkey', 'conrelid')} AS cols, ${names('confkey', 'confrelid')} AS "refCols",
+            c.confupdtype::text AS upd, c.confdeltype::text AS del, c.confmatchtype::text AS match
+       FROM pg_constraint c
+      WHERE c.contype = 'f' AND c.conrelid <> c.confrelid AND (c.conrelid = ANY($1::oid[]) OR c.confrelid = ANY($1::oid[]))
+      ORDER BY c.conname`,
+    [oids],
+  );
+  return rows.map((r) => ({ ...r, childOid: Number(r.childOid), parentOid: Number(r.parentOid) }));
 }
 
 const MAX_ROWS_SHOWN = 20;
@@ -98,7 +161,7 @@ async function fingerprint(pool: pg.Pool, tables: Map<string, unknown[]>): Promi
   for (const [table, ids] of tables) {
     const { rows } = await pool.query<{ fp: string }>(
       `SELECT COALESCE(md5(string_agg(to_jsonb(t)::text, ',' ORDER BY t.id)), 'empty') AS fp
-         FROM ${quoteIdent(table)} AS t WHERE t.id = ANY($1)`,
+         FROM ONLY ${qualified(table)} AS t WHERE t.id = ANY($1)`,
       [ids],
     );
     parts.push(`${table}:${rows[0]!.fp}`);
@@ -134,6 +197,7 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
   const forward: ShadowStep[] = [];
   const revert: ShadowStep[] = [];
   let identical = true;
+  let constraintError: string | undefined;
 
   const client = await pool.connect();
   try {
@@ -141,28 +205,149 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
     const temp = new Map<string, string>();
     const initial = new Map<string, Map<string, Row>>(); // table -> id -> original before row
     const colsOf = new Map<string, Set<string>>();
+    const insertableOf = new Map<string, Set<string>>();
+    const updatableOf = new Map<string, Set<string>>();
+    const selfFksOf = new Map<string, { oid: number; fks: SelfFk[] }>();
+    const tableByOid = new Map<number, string>();
     let n = 0;
     for (const table of idsByTable.keys()) {
-      const cols = await catalog.columns(table);
-      colsOf.set(table, cols);
+      // Same column rules as the live connector (generated never written, GENERATED ALWAYS
+      // identity only via OVERRIDING SYSTEM VALUE), read on this transaction's connection.
+      colsOf.set(table, await catalog.columns(table, client));
+      insertableOf.set(table, await catalog.insertable(table, client));
+      updatableOf.set(table, await catalog.updatable(table, client));
       const name = `shadow_${n++}`;
       temp.set(table, name);
-      await client.query(`CREATE TEMP TABLE ${name} (LIKE ${quoteIdent(table)} INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES)`);
+      // INCLUDING IDENTITY / GENERATED: generated columns are recomputed in the shadow exactly as
+      // in the live table, so shadow results and the live after_state compare like for like.
+      await client.query(
+        `CREATE TEMP TABLE ${name} (LIKE ${qualified(table)} INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES INCLUDING IDENTITY INCLUDING GENERATED)`,
+      );
+      const oid = await TableCatalog.oid(client, table);
+      await copyDeferrableKeys(client, oid, name);
+      selfFksOf.set(table, { oid, fks: await selfForeignKeys(client, oid) });
+      tableByOid.set(oid, table);
       initial.set(table, new Map());
     }
+    /** Mirrors the live restore: one INSERT ... OVERRIDING SYSTEM VALUE of the insertable columns. */
+    const insertRow = async (table: string, row: Row) => {
+      const t = temp.get(table)!;
+      const rowCols = Object.keys(row).filter((c) => insertableOf.get(table)!.has(c));
+      await client.query(
+        `INSERT INTO ${t} (${rowCols.map(quoteIdent).join(', ')}) OVERRIDING SYSTEM VALUE
+         SELECT ${rowCols.map((c) => `r.${quoteIdent(c)}`).join(', ')} FROM jsonb_populate_record(NULL::${t}, $1::jsonb) AS r`,
+        [JSON.stringify(row)],
+      );
+    };
     // Seed: the earliest recorded before-state of each row is the pristine state.
     for (const s of pgSnaps) {
-      const t = temp.get(s.target)!;
       for (const row of s.before_state as Row[]) {
         const seen = initial.get(s.target)!;
         if (seen.has(String(row.id))) continue;
         seen.set(String(row.id), row);
+        await insertRow(s.target, row);
+      }
+    }
+    // Self-referencing foreign keys behave in the shadow as they do live. The shadow only holds
+    // the run's own rows, so the live rows they reference are copied in first (read-only, as
+    // context: never compared), then the constraint is added NOT VALID: every write the replay
+    // makes is checked, while a seeded reference to a row that no longer exists live is tolerated.
+    for (const [table, { fks }] of selfFksOf) {
+      if (fks.length === 0) continue;
+      const t = temp.get(table)!;
+      const ins = [...insertableOf.get(table)!];
+      for (let round = 0; round < 25; round++) {
+        let added = 0;
+        await client.query('SAVEPOINT seed_parents');
+        try {
+          for (const fk of fks) {
+            const res = await client.query(
+              `INSERT INTO ${t} (${ins.map(quoteIdent).join(', ')}) OVERRIDING SYSTEM VALUE
+               SELECT ${ins.map((c) => `l.${quoteIdent(c)}`).join(', ')} FROM ONLY ${qualified(table)} AS l
+                WHERE (${fk.refCols.map((c) => `l.${quoteIdent(c)}`).join(', ')}) IN
+                      (SELECT ${fk.cols.map((c) => `x.${quoteIdent(c)}`).join(', ')} FROM ${t} AS x)
+                  AND NOT EXISTS (SELECT 1 FROM ${t} AS y WHERE y.id = l.id)`,
+            );
+            added += res.rowCount ?? 0;
+          }
+          await client.query('RELEASE SAVEPOINT seed_parents');
+        } catch {
+          // A live parent clashing with a seeded Before State (e.g. a unique value): stop adding context.
+          await client.query('ROLLBACK TO SAVEPOINT seed_parents');
+          await client.query('RELEASE SAVEPOINT seed_parents');
+          break;
+        }
+        if (added === 0) break;
+      }
+      for (const fk of fks) {
         await client.query(
-          `INSERT INTO ${t} SELECT * FROM jsonb_populate_record(NULL::${t}, $1::jsonb)`,
-          [JSON.stringify(row)],
+          `ALTER TABLE ${t} ADD FOREIGN KEY (${fk.cols.map(quoteIdent).join(', ')}) REFERENCES ${t} (${fk.refCols.map(quoteIdent).join(', ')})
+             ${fk.match === 'f' ? 'MATCH FULL' : ''} ON UPDATE ${FK_ACTION[fk.upd] ?? 'NO ACTION'} ON DELETE ${FK_ACTION[fk.del] ?? 'NO ACTION'}
+             ${fk.deferrable ? `DEFERRABLE INITIALLY ${fk.deferred ? 'DEFERRED' : 'IMMEDIATE'}` : 'NOT DEFERRABLE'} NOT VALID`,
         );
       }
     }
+
+    // Step boundaries behave like the live commits between steps: every deferred constraint is
+    // checked at the end of each step (SET CONSTRAINTS ALL IMMEDIATE), then the INITIALLY DEFERRED
+    // ones go back to deferred for the next step.
+    const { rows: deferredRows } = await client.query<{ name: string }>(
+      `SELECT quote_ident(n.nspname) || '.' || quote_ident(c.conname) AS name
+         FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace
+        WHERE c.condeferred AND c.conrelid IN (SELECT unnest($1::text[])::regclass)`,
+      [[...temp.values()]],
+    );
+    const stepBoundary = async () => {
+      await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+      if (deferredRows.length > 0) await client.query(`SET CONSTRAINTS ${deferredRows.map((r) => r.name).join(', ')} DEFERRED`);
+    };
+
+    // Foreign keys to and from other tables are not copied onto the shadow tables: they are checked
+    // read-only, against the shadow copy of a run table or else the live table, whenever a simulated
+    // revert step writes a referencing column or changes a referenced one.
+    const crossFks = await crossTableForeignKeys(client, [...tableByOid.keys()]);
+    /** Rows of a relation as the shadow sees them: the shadow copy over the live rows of a run table. */
+    const relation = (oid: number, ref: string) => {
+      const table = tableByOid.get(oid);
+      if (!table) return `(SELECT * FROM ONLY ${ref})`;
+      const t = temp.get(table)!;
+      return `(SELECT * FROM ${t} UNION ALL SELECT l.* FROM ONLY ${qualified(table)} AS l WHERE NOT EXISTS (SELECT 1 FROM ${t} AS s WHERE s.id = l.id))`;
+    };
+    const fkMatch = (fk: CrossFk, child: string, parent: string) => fk.cols.map((c, i) => `${parent}.${quoteIdent(fk.refCols[i]!)} = ${child}.${quoteIdent(c)}`).join(' AND ');
+    const checkForeignKeys = async (table: string, oid: number, written: { cols: string[]; rows: Row[]; inserted: boolean }[], preRows: Row[]) => {
+      const t = temp.get(table)!;
+      for (const g of written) {
+        const ids = g.rows.map((r) => r.id);
+        for (const fk of crossFks.filter((f) => f.childOid === oid && (g.inserted || f.cols.some((c) => g.cols.includes(c))))) {
+          const notNull = fk.cols.map((c) => `x.${quoteIdent(c)} IS NOT NULL`).join(' AND ');
+          const partial = fk.match === 'f' && fk.cols.length > 1
+            ? ` OR num_nonnulls(${fk.cols.map((c) => `x.${quoteIdent(c)}`).join(', ')}) BETWEEN 1 AND ${fk.cols.length - 1}`
+            : '';
+          const { rows } = await client.query<{ id: unknown }>(
+            `SELECT x.id FROM ${t} AS x WHERE x.id = ANY($1)
+                AND ((${notNull} AND NOT EXISTS (SELECT 1 FROM ${relation(fk.parentOid, fk.parent)} AS p WHERE ${fkMatch(fk, 'x', 'p')}))${partial})
+              ORDER BY x.id LIMIT 5`,
+            [ids],
+          );
+          if (rows.length > 0) {
+            throw new RollikeyError('foreign_key_violation', `Restoring row(s) ${rows.map((r) => String(r.id)).join(', ')} of "${table}" would violate ${fk.name}: no matching row in ${fk.parent}`);
+          }
+        }
+      }
+      const changed = new Set(written.filter((g) => !g.inserted).flatMap((g) => g.cols));
+      if (preRows.length === 0) return;
+      for (const fk of crossFks.filter((f) => f.parentOid === oid && f.refCols.some((c) => changed.has(c)))) {
+        const { rows } = await client.query(
+          `SELECT 1 FROM ${relation(fk.childOid, fk.child)} AS c
+             JOIN jsonb_populate_recordset(NULL::${t}, $1::jsonb) AS pre ON ${fkMatch(fk, 'c', 'pre')}
+            WHERE NOT EXISTS (SELECT 1 FROM ${relation(oid, qualified(table))} AS p WHERE ${fkMatch(fk, 'c', 'p')}) LIMIT 1`,
+          [JSON.stringify(preRows)],
+        );
+        if (rows.length > 0) {
+          throw new RollikeyError('foreign_key_violation', `Restoring "${table}" would change key values still referenced from ${fk.child} via ${fk.name}`);
+        }
+      }
+    };
 
     const readRows = async (table: string, ids: unknown[]): Promise<Map<string, Row>> => {
       const { rows } = await client.query<{ row: Row }>(
@@ -204,6 +389,7 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
       const before = s.before_state as Row[];
       const ids = before.map((r) => r.id);
       const cols = colsOf.get(s.target)!;
+      const updatable = updatableOf.get(s.target)!;
       const req = s.request as { set?: Record<string, unknown> };
       await client.query('SAVEPOINT step');
       try {
@@ -213,6 +399,7 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
           const params: unknown[] = [ids];
           const assigns = Object.entries(req.set ?? {}).map(([k, v]) => {
             if (!cols.has(k) || k === 'id') throw new RollikeyError('unknown_column', `Column "${k}" is not replayable`);
+            if (!updatable.has(k)) throw new RollikeyError('generated_column', `Column "${k}" is generated and cannot be updated`);
             params.push(v);
             return `${quoteIdent(k)} = $${params.length}`;
           });
@@ -225,6 +412,7 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
         } else {
           await client.query(`DELETE FROM ${temp.get(s.target)} AS t WHERE t.id = ANY($1)`, [ids]);
         }
+        await stepBoundary();
         const afterById = new Map(afterRows.map((r) => [String(r.id), r]));
         const rows = ids.slice(0, MAX_ROWS_SHOWN).map((id) => {
           const b = current.get(String(id)) ?? null;
@@ -242,6 +430,7 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
         });
       } catch (err) {
         await client.query('ROLLBACK TO SAVEPOINT step');
+        await stepBoundary();
         forward.push({ ...base, outcome: 'shadow_error', error: (err as Error).message, note: 'This step would fail against the cloned state (e.g. a constraint violation).' });
       }
       await client.query('RELEASE SAVEPOINT step');
@@ -276,24 +465,74 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
       }
       if (!Array.isArray(s.before_state)) continue;
       const t = temp.get(s.target)!;
-      const cols = [...colsOf.get(s.target)!];
-      // Same rule as the live revert: an update inverse restores only the columns the agent set.
-      const touched = s.action_type === 'pg.update' ? Object.keys(((s.request ?? {}) as { set?: Row }).set ?? {}) : null;
-      for (const row of s.before_state as Row[]) {
-        const rowCols = Object.keys(row).filter((c) => cols.includes(c));
-        const nonId = rowCols.filter((c) => c !== 'id' && (!touched || touched.includes(c)));
-        const exists = (await client.query(`SELECT 1 FROM ${t} WHERE id = $1`, [row.id])).rowCount;
-        if (!exists) {
-          await client.query(`INSERT INTO ${t} SELECT * FROM jsonb_populate_record(NULL::${t}, $1::jsonb)`, [JSON.stringify(row)]);
-        } else if (nonId.length) {
+      const updatable = updatableOf.get(s.target)!;
+      const insertable = insertableOf.get(s.target)!;
+      const liveOid = selfFksOf.get(s.target)!.oid;
+      // Same statements as the live restore (PostgresProxy.restore): an update inverse restores only
+      // the columns the agent set; generated / GENERATED ALWAYS identity columns are never UPDATEd;
+      // one set-based UPDATE per column signature, then one INSERT, each checked as one statement.
+      const touched = s.action_type === 'pg.update' ? Object.keys(((s.request ?? {}) as { set?: Row }).set ?? {}).filter((c) => c !== 'id') : null;
+      const rows = s.before_state as Row[];
+      await client.query('SAVEPOINT rstep');
+      try {
+        const { rows: present } = await client.query<{ id: unknown }>(`SELECT id FROM ${t} WHERE id = ANY($1)`, [rows.map((r) => r.id)]);
+        const presentIds = new Set(present.map((r) => String(r.id)));
+        const updates = groupBySignature(
+          rows.filter((r) => presentIds.has(String(r.id))),
+          (row) => (touched ?? Object.keys(row).filter((c) => c !== 'id')).filter((c) => updatable.has(c)),
+        );
+        const inserts = groupBySignature(rows.filter((r) => !presentIds.has(String(r.id))), (row) => Object.keys(row).filter((c) => insertable.has(c)));
+        let preRows: Row[] = [];
+        if (updates.length > 0) {
+          // As live: a restore UPDATE that would cascade into rows outside the snapshot halts.
+          const setCols = [...new Set(updates.flatMap((g) => g.cols))];
+          const cascades = await TableCatalog.cascadingReferences(client, liveOid, 'pg.update', setCols);
+          if (cascades.length > 0) {
+            throw new RollikeyError('cascade_blocked', `Restoring "${s.target}" would cascade via ${cascades.map((c) => c.constraint).join(', ')}`);
+          }
+          preRows = [...(await readRows(s.target, updates.flatMap((g) => g.rows.map((r) => r.id)))).values()];
+        }
+        for (const g of updates) {
           await client.query(
-            `UPDATE ${t} AS x SET ${nonId.map((c) => `${quoteIdent(c)} = r.${quoteIdent(c)}`).join(', ')}
-               FROM jsonb_populate_record(NULL::${t}, $1::jsonb) AS r WHERE x.id = r.id`,
-            [JSON.stringify(row)],
+            `UPDATE ${t} AS x SET ${g.cols.map((c) => `${quoteIdent(c)} = r.${quoteIdent(c)}`).join(', ')}
+               FROM jsonb_populate_recordset(NULL::${t}, $1::jsonb) AS r WHERE x.id = r.id`,
+            [JSON.stringify(g.rows)],
           );
         }
+        for (const g of inserts) {
+          await client.query(
+            `INSERT INTO ${t} (${g.cols.map(quoteIdent).join(', ')}) OVERRIDING SYSTEM VALUE
+             SELECT ${g.cols.map((c) => `r.${quoteIdent(c)}`).join(', ')} FROM jsonb_populate_recordset(NULL::${t}, $1::jsonb) AS r`,
+            [JSON.stringify(g.rows)],
+          );
+        }
+        await checkForeignKeys(s.target, liveOid, [
+          ...updates.map((g) => ({ ...g, inserted: false })),
+          ...inserts.map((g) => ({ ...g, inserted: true })),
+        ], preRows);
+        await stepBoundary();
+        await client.query('RELEASE SAVEPOINT rstep');
+        revert.push({ ...base, outcome: 'simulated', note: `Restored ${rows.length} row(s) from the Before-State snapshot.` });
+      } catch (err) {
+        await client.query('ROLLBACK TO SAVEPOINT rstep');
+        await client.query('RELEASE SAVEPOINT rstep');
+        await stepBoundary();
+        revert.push({ ...base, outcome: 'shadow_error', error: (err as Error).message, note: 'The live revert would halt at this step (LIFO stops at the first failure).' });
+        identical = false;
+        break;
       }
-      revert.push({ ...base, outcome: 'simulated', note: `Restored ${(s.before_state as Row[]).length} row(s) from the Before-State snapshot.` });
+    }
+
+    // Deferred constraints are checked at commit, which the shadow never reaches: force every
+    // constraint to be checked now, so the verdict below includes them.
+    await client.query('SAVEPOINT verify');
+    try {
+      await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+      await client.query('RELEASE SAVEPOINT verify');
+    } catch (err) {
+      await client.query('ROLLBACK TO SAVEPOINT verify');
+      constraintError = (err as Error).message;
+      identical = false;
     }
 
     for (const [table, originals] of initial) {
@@ -326,5 +565,6 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
     forward,
     revert,
     identicalAfterRevert: identical,
+    ...(constraintError ? { constraintError } : {}),
   };
 }

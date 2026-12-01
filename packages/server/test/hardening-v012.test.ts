@@ -72,7 +72,8 @@ describe('(a) fence-aware completeAction and pre-lock fence check', () => {
     assert.equal(row.error, LATE_SIDE_EFFECT);
     assert.deepEqual(row.after_state, receipt, 'the provider receipt is never lost');
 
-    await noteActionError(infra.pool, snap.id, 'ledger blip', { ...receipt, extra: 1 });
+    // v0.1.3: a receipt on a row whose revert already started is a late side effect: kept, and thrown.
+    await assert.rejects(noteActionError(infra.pool, snap.id, 'ledger blip', { ...receipt, extra: 1 }), code('late_side_effect'));
     const noted = await snapshot(snap.id);
     assert.equal((noted.after_state as { extra?: number }).extra, 1, 'noteActionError records receipts on revert_failed rows');
     assert.equal(noted.error, LATE_SIDE_EFFECT, 'the late-side-effect marker is kept');
@@ -88,7 +89,7 @@ describe('(a) fence-aware completeAction and pre-lock fence check', () => {
     assert.deepEqual(row.after_state, { ts: '1.2' });
   });
 
-  it('a row already reverted by a real compensation stays reverted; a noop-reverted row flips to revert_failed', async () => {
+  it('a late receipt flips any reverted row (real or noop compensation) to revert_failed (v0.1.3)', async () => {
     const runId = rid('revd');
     const real = await pending(runId);
     const noop = await pending(runId);
@@ -99,7 +100,9 @@ describe('(a) fence-aware completeAction and pre-lock fence check', () => {
     await assert.rejects(completeAction(infra.pool, noop.id, { ts: 'n' }), code('late_side_effect'));
     const r = await snapshot(real.id);
     const n = await snapshot(noop.id);
-    assert.equal(r.status, 'reverted');
+    // v0.1.3: an earlier revert may have run before this write landed, so it is never trusted.
+    assert.equal(r.status, 'revert_failed');
+    assert.equal(r.error, LATE_SIDE_EFFECT);
     assert.deepEqual(r.after_state, { ts: 'r' });
     assert.equal(n.status, 'revert_failed');
     assert.deepEqual(n.after_state, { ts: 'n' });

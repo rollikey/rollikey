@@ -2,7 +2,7 @@ import type pg from 'pg';
 import type { Redis } from 'ioredis';
 import { z } from 'zod';
 import { STALE_RELEASING_SECONDS, delHolds, notFencedSql, redisHoldSeconds } from './airlock.js';
-import { RollikeyError, assertRunId, completeAction, evaluateBulk, failAction, lockRunXact, noteActionError, recordAction, type SnapshotRow } from './ledger.js';
+import { RollikeyError, assertRunId, completeAction, evaluateBulk, failAction, lockRunXact, noteActionError, recordAction, rethrowLate, type SnapshotRow } from './ledger.js';
 
 /** Slack (or the local sink) definitively refused the post: it certainly was not delivered. */
 export class SlackRejectedError extends Error {
@@ -21,7 +21,7 @@ export const DEFINITIVE_SLACK_ERRORS: ReadonlySet<string> = new Set([
   'channel_not_found', 'not_in_channel', 'is_archived', 'msg_too_long', 'no_text', 'invalid_auth', 'not_authed',
   'account_inactive', 'token_revoked', 'missing_scope', 'ratelimited', 'invalid_arguments',
 ]);
-interface Delivered { ts: string; channelId: string }
+interface Delivered { ts: string; channelId: string; backend: SlackBackendName }
 
 export const slackPostSchema = z.object({
   runId: z.string(),
@@ -44,6 +44,26 @@ export interface SlackQueueRow {
   id: string; run_id: string; status: 'held' | 'releasing' | 'released' | 'cancelled' | 'failed'; channel: string; text: string;
   thread_ts: string | null; reason: string; release_at: Date; attempts: number; message_ts: string | null; error: string | null;
   created_at: Date; released_at: Date | null; cancelled_at: Date | null; releasing_at?: Date | null; message_channel?: string | null;
+  /** Backend that actually delivered the post (null before v0.1.3 or while not yet released). */
+  delivery_backend?: SlackBackendName | null;
+}
+
+type Db = pg.Pool | pg.PoolClient;
+const BACKENDS: ReadonlySet<string> = new Set(['bot', 'webhook', 'sink']);
+/** Sink dedup keys: one stored message per direct-post snapshot / per airlock queue entry. */
+export const sinkKeyOfSnapshot = (snapshotId: string) => `snapshot:${snapshotId}`;
+export const sinkKeyOfQueue = (queueId: string) => `queue:${queueId}`;
+/** No Slack request may hang a post, a release or a revert holding the run lock indefinitely. */
+const SLACK_TIMEOUT_MS = 30_000;
+
+/**
+ * Backend of a delivery recorded before v0.1.3 (no backend stored), from the ts alone: webhook
+ * receipts are "webhook:<ms>", Slack ts values carry exactly 6 decimals, and sink ts values carry
+ * the microsecond timestamp plus a sequence number (more than 6 decimals).
+ */
+export function legacySlackBackend(ts: string): SlackBackendName {
+  if (ts.startsWith('webhook:')) return 'webhook';
+  return /^\d+\.\d{6}$/.test(ts) ? 'bot' : 'sink';
 }
 
 export interface SlackDeps {
@@ -124,20 +144,22 @@ export class SlackProxy {
     }
     let sent: Delivered;
     try {
-      sent = await this.deliver({ channel, text: req.text, threadTs: req.threadTs, runId: req.runId });
+      sent = await this.deliver({ channel, text: req.text, threadTs: req.threadTs, runId: req.runId, dedupKey: sinkKeyOfSnapshot(snap.id) });
     } catch (err) {
       if (err instanceof SlackRejectedError) await failAction(pool, snap.id, err.message).catch(() => {});
       else await noteActionError(pool, snap.id, `delivery outcome unknown: ${(err as Error).message}`).catch(() => {});
       throw err;
     }
+    // The receipt names the backend that delivered it: revert() retracts through exactly that one.
+    const receipt = { mode: 'direct', channel, channelId: sent.channelId, ts: sent.ts, backend: sent.backend };
     try {
-      await completeAction(pool, snap.id, { mode: 'direct', channel, channelId: sent.channelId, ts: sent.ts, backend: this.backend });
+      await completeAction(pool, snap.id, receipt);
     } catch (err) {
       // Posted. Keep the receipt on the still-'pending' row so revert() can retract it.
-      await noteActionError(pool, snap.id, (err as Error).message, { mode: 'direct', channel, channelId: sent.channelId, ts: sent.ts, backend: this.backend }).catch(() => {});
+      await noteActionError(pool, snap.id, (err as Error).message, receipt).catch(rethrowLate);
       throw err;
     }
-    return { status: 'applied', ...base, ts: sent.ts, backend: this.backend };
+    return { status: 'applied', ...base, ts: sent.ts, backend: sent.backend };
   }
 
   /** Channel archiving is never allowed through the proxy: always blocked, always recorded. */
@@ -151,34 +173,46 @@ export class SlackProxy {
   }
 
   // ---- delivery backends -----------------------------------------------------------------------
-  private async deliver(m: { channel: string; text: string; threadTs?: string | undefined; runId: string }): Promise<Delivered> {
+  private async deliver(m: { channel: string; text: string; threadTs?: string | undefined; runId: string; dedupKey: string }): Promise<Delivered> {
     const { botToken, webhookUrl, pool } = this.deps;
     if (botToken) {
       const r = await this.slackApi('chat.postMessage', { channel: m.channel, text: m.text, ...(m.threadTs ? { thread_ts: m.threadTs } : {}) });
       // chat.delete needs the channel ID Slack resolved the name to.
-      return { ts: String(r.ts), channelId: String(r.channel ?? m.channel) };
+      return { ts: String(r.ts), channelId: String(r.channel ?? m.channel), backend: 'bot' };
     }
     if (webhookUrl) {
-      const res = await fetch(webhookUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: m.text, channel: m.channel }) });
+      const res = await fetch(webhookUrl, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: m.text, channel: m.channel }),
+        signal: AbortSignal.timeout(SLACK_TIMEOUT_MS),
+      });
       if (res.status >= 400 && res.status < 500) throw new SlackRejectedError(`Slack webhook HTTP ${res.status}`);
       if (!res.ok) throw new Error(`Slack webhook HTTP ${res.status}`);
-      return { ts: `webhook:${Date.now()}`, channelId: m.channel };
+      return { ts: `webhook:${Date.now()}`, channelId: m.channel, backend: 'webhook' };
     }
+    // Idempotent per snapshot / queue entry: a retry after a lost response (the insert committed,
+    // the reply never arrived) returns the very same message instead of posting it twice.
     let rows: { ts: string }[];
     try {
       ({ rows } = await pool.query<{ ts: string }>(
-        `INSERT INTO rollikey_slack_sink (ts, channel, text, thread_ts, run_id)
-         VALUES (to_char(extract(epoch FROM clock_timestamp()), 'FM9999999999.000000') || nextval('rollikey_slack_sink_id_seq')::text, $1, $2, $3, $4) RETURNING ts`,
-        [m.channel, m.text, m.threadTs ?? null, m.runId]));
+        `INSERT INTO rollikey_slack_sink (ts, channel, text, thread_ts, run_id, dedup_key)
+         VALUES (to_char(extract(epoch FROM clock_timestamp()), 'FM9999999999.000000') || nextval('rollikey_slack_sink_id_seq')::text, $1, $2, $3, $4, $5)
+         ON CONFLICT (dedup_key) DO UPDATE SET dedup_key = EXCLUDED.dedup_key
+         RETURNING ts`,
+        [m.channel, m.text, m.threadTs ?? null, m.runId, m.dedupKey]));
     } catch (err) {
-      throw new SlackRejectedError(`Slack sink insert failed: ${(err as Error).message}`);
+      // Only a data / integrity error proves the message was not stored. A connection drop or
+      // timeout leaves the outcome unknown: it is never reported as a definitive rejection.
+      const code = (err as { code?: unknown }).code;
+      if (typeof code === 'string' && /^2[23]/.test(code)) throw new SlackRejectedError(`Slack sink insert failed: ${(err as Error).message}`);
+      throw err;
     }
-    return { ts: rows[0]!.ts, channelId: m.channel };
+    return { ts: rows[0]!.ts, channelId: m.channel, backend: 'sink' };
   }
 
   private async slackApi(method: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
     const res = await fetch(`https://slack.com/api/${method}`, {
       method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8', authorization: `Bearer ${this.deps.botToken}` }, body: JSON.stringify(body),
+      signal: AbortSignal.timeout(SLACK_TIMEOUT_MS),
     });
     const j = (await res.json()) as { ok: boolean; error?: string } & Record<string, unknown>;
     if (!j.ok) {
@@ -189,8 +223,16 @@ export class SlackProxy {
     return j;
   }
 
-  private async retract(channel: string, ts: string): Promise<Record<string, unknown>> {
-    if (this.deps.botToken) {
+  /**
+   * Retract a delivered post through exactly the backend that delivered it (never whatever is
+   * configured now): a bot post with no SLACK_BOT_TOKEN fails closed instead of touching the sink.
+   */
+  private async retract(channel: string, ts: string, recorded: string | null | undefined, db: Db): Promise<Record<string, unknown>> {
+    const backend: SlackBackendName = recorded && BACKENDS.has(recorded) ? (recorded as SlackBackendName) : legacySlackBackend(ts);
+    if (backend === 'bot') {
+      if (!this.deps.botToken) {
+        throw new RollikeyError('slack_not_configured', `Slack message ${ts} in ${channel} was posted by the bot, but SLACK_BOT_TOKEN is not set; set it and re-run revert() (nothing was deleted)`);
+      }
       try {
         await this.slackApi('chat.delete', { channel, ts });
       } catch (err) {
@@ -199,9 +241,9 @@ export class SlackProxy {
         }
         throw err;
       }
-      return { type: 'slack_message_deleted', channel, ts };
+      return { type: 'slack_message_deleted', channel, ts, backend };
     }
-    if (this.deps.webhookUrl || ts.startsWith('webhook:')) {
+    if (backend === 'webhook') {
       // Like an SMTP email that already left: unrecallable. Reported, never a LIFO halt, so the
       // earlier Postgres / Stripe / S3 steps of the run still get reverted.
       return {
@@ -209,7 +251,10 @@ export class SlackProxy {
         note: `Posted via incoming webhook; it cannot be deleted. Remove it from #${channel} manually if needed`,
       };
     }
-    await this.deps.pool.query(`UPDATE rollikey_slack_sink SET deleted = true WHERE ts = $1`, [ts]);
+    const res = await db.query(`UPDATE rollikey_slack_sink SET deleted = true WHERE ts = $1`, [ts]);
+    if (res.rowCount !== 1) {
+      throw new RollikeyError('sink_message_missing', `Local Slack sink has ${res.rowCount ?? 0} message(s) with ts ${ts}, expected exactly 1; manual review required`);
+    }
     return { type: 'slack_message_deleted', channel, ts, backend: 'sink' };
   }
 
@@ -235,7 +280,7 @@ export class SlackProxy {
     if (!msg) return false;
     let sent: Delivered;
     try {
-      sent = await this.deliver({ channel: msg.channel, text: msg.text, threadTs: msg.thread_ts ?? undefined, runId: msg.run_id });
+      sent = await this.deliver({ channel: msg.channel, text: msg.text, threadTs: msg.thread_ts ?? undefined, runId: msg.run_id, dedupKey: sinkKeyOfQueue(msg.id) });
     } catch (err) {
       const message = (err as Error).message;
       if (err instanceof SlackRejectedError) {
@@ -256,9 +301,10 @@ export class SlackProxy {
     }
     try {
       await pool.query(
-        `UPDATE rollikey_slack_queue SET status = 'released', released_at = now(), message_ts = $2, message_channel = $3, error = NULL
+        `UPDATE rollikey_slack_queue
+            SET status = 'released', released_at = now(), message_ts = $2, message_channel = $3, delivery_backend = $4, error = NULL
           WHERE id = $1 AND status = 'releasing'`,
-        [id, sent.ts, sent.channelId]);
+        [id, sent.ts, sent.channelId, sent.backend]);
     } catch (err) {
       this.deps.log?.(`slack airlock: ${id} was POSTED (ts ${sent.ts}) but could not be marked released (${(err as Error).message}); it stays 'releasing'`);
     }
@@ -301,26 +347,30 @@ export class SlackProxy {
   }
 
   // ---- inverse used by revert() ----------------------------------------------------------------
-  async compensate(snap: SnapshotRow): Promise<Record<string, unknown>> {
+  async compensate(snap: SnapshotRow, db: Db = this.deps.pool): Promise<Record<string, unknown>> {
     if (snap.action_type === 'slack.archive') return { type: 'noop', note: 'Channel archiving is always blocked; nothing was archived' };
     const before = (snap.before_state ?? {}) as { mode?: 'airlock' | 'direct' };
-    const after = (snap.after_state ?? null) as { mode?: string; queueId?: string; channel?: string; channelId?: string; ts?: string } | null;
+    const after = (snap.after_state ?? null) as { mode?: string; queueId?: string; channel?: string; channelId?: string; ts?: string; backend?: string } | null;
     if (!after?.mode) {
       // Pending without a receipt. A queued post is cancelled by run in cancelRun(); a direct post
       // may or may not have reached Slack and has no ts to retract: never claim it was undone.
       if (before.mode === 'airlock') return { type: 'noop', note: 'Airlock entry was never confirmed; held posts of the run were cancelled' };
+      // A sink delivery whose reply was lost is still found by its dedup key.
+      const { rows: sunk } = await db.query<{ ts: string; channel: string }>(
+        'SELECT ts, channel FROM rollikey_slack_sink WHERE dedup_key = $1', [sinkKeyOfSnapshot(snap.id)]);
+      if (sunk[0]) return { ...(await this.retract(sunk[0].channel, sunk[0].ts, 'sink', db)), note: 'Reconciled through the sink dedup key' };
       throw new RollikeyError('unresolved_intent', `Slack post (snapshot ${snap.id}) may have been delivered but has no receipt; check #${(snap.before_state as { channel?: string }).channel} manually`);
     }
-    if (after.mode === 'direct') return this.retract(after.channelId ?? after.channel!, after.ts!);
+    if (after.mode === 'direct') return this.retract(after.channelId ?? after.channel!, after.ts!, after.backend, db);
 
-    const { pool, redis } = this.deps;
-    const cancel = await pool.query<{ id: string }>(
+    const { redis } = this.deps;
+    const cancel = await db.query<{ id: string }>(
       `UPDATE rollikey_slack_queue SET status = 'cancelled', cancelled_at = now() WHERE id = $1 AND status = 'held' RETURNING id`, [after.queueId]);
     if (cancel.rowCount) {
       await delHolds(redis, [slackHoldKey(after.queueId!)], this.deps.log);
       return { type: 'slack_airlock_cancelled', queueId: after.queueId };
     }
-    const { rows } = await pool.query<SlackQueueRow & { stale: boolean }>(
+    const { rows } = await db.query<SlackQueueRow & { stale: boolean }>(
       `SELECT *, COALESCE(releasing_at, created_at) < now() - make_interval(secs => $2) AS stale FROM rollikey_slack_queue WHERE id = $1`,
       [after.queueId, STALE_RELEASING_SECONDS]);
     const q = rows[0];
@@ -331,6 +381,7 @@ export class SlackProxy {
       throw new RollikeyError('in_flight', 'Slack message is being released right now; retry the revert in a moment');
     }
     if (!q.message_ts) throw new RollikeyError('unresolved_intent', `Slack message ${q.id} is released but has no ts to retract`);
-    return { ...(await this.retract(q.message_channel ?? q.channel, q.message_ts)), queueId: q.id, note: 'Already posted; deleted after release' };
+    const retracted = await this.retract(q.message_channel ?? q.channel, q.message_ts, q.delivery_backend, db);
+    return { ...retracted, queueId: q.id, note: retracted.unrecallable ? retracted.note : 'Already posted; deleted after release' };
   }
 }

@@ -72,6 +72,21 @@ export interface RevertDeps {
 
 const REVERTABLE = `('applied', 'pending', 'revert_failed', 'reverting')`;
 
+/** S3 / GitHub calls whose outbound request may still be in flight while the row is young. */
+const IN_FLIGHT_CONNECTORS = /^(s3|github)\./;
+const DEFAULT_IN_FLIGHT_WINDOW_MS = 60_000;
+
+/**
+ * ROLLIKEY_INFLIGHT_WINDOW_MS (default 60000): a 'pending' S3 / GitHub snapshot with no receipt
+ * younger than this is treated as still in flight, and LIFO halts on it. Read on every revert.
+ */
+export function inflightWindowMs(raw = process.env.ROLLIKEY_INFLIGHT_WINDOW_MS): number {
+  if (raw === undefined || raw === '') return DEFAULT_IN_FLIGHT_WINDOW_MS;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) throw new RollikeyError('invalid_config', `ROLLIKEY_INFLIGHT_WINDOW_MS must be a non-negative integer, got "${raw}"`);
+  return n;
+}
+
 /**
  * Deterministic LIFO revert:
  *   0. fence the run (no new mutation / airlock message can join it);
@@ -90,14 +105,21 @@ export async function revertRun(deps: RevertDeps, runId: string, opts: RevertOpt
     throw new RollikeyError('invalid_skip_step_ids', 'skipStepIds must be an array of snapshot ids');
   }
   const skipSet = new Set(skipIds);
+  const windowMs = inflightWindowMs();
   const client = await deps.pool.connect();
-  let locked = false;
+  // The client is held across S3 / GitHub / Stripe / Slack calls: a connection dropped by the server
+  // meanwhile emits 'error' on it, which must not crash the process (the failing query still throws).
+  const onClientError = () => {};
+  client.on('error', onClientError);
+  // Tracked separately from success: a lock_timeout (55P03) can race the lock grant (Postgres bug
+  // #17686), leaving the session holding a lock whose acquisition reported failure.
+  let lockAttempted = false;
   try {
     // Session-level lock: blocks new mutations in this run for the whole revert.
     await client.query(`SET lock_timeout = '10s'`);
     try {
+      lockAttempted = true;
       await client.query('SELECT pg_advisory_lock(hashtext($1))', [runLockKey(runId)]);
-      locked = true;
     } catch (err) {
       throw new RollikeyError('run_busy', `Could not lock run "${runId}" (another revert or mutation holds it): ${(err as Error).message}`);
     }
@@ -131,6 +153,7 @@ export async function revertRun(deps: RevertDeps, runId: string, opts: RevertOpt
         steps.push({ ...base, status: 'skipped', compensation: note, ...(listed.error ? { error: listed.error } : {}) });
         continue;
       }
+      let claimed = false;
       try {
         let compensation: Record<string, unknown>;
         if (listed.action_type.startsWith('pg.')) {
@@ -144,6 +167,26 @@ export async function revertRun(deps: RevertDeps, runId: string, opts: RevertOpt
           await markReverted(client, listed.id, compensation, ['applied', 'pending', 'revert_failed', 'reverting']);
           await client.query('COMMIT');
         } else {
+          if (IN_FLIGHT_CONNECTORS.test(listed.action_type)) {
+            // The agent's S3 / GitHub request may still be on the wire: never revert the earlier
+            // steps underneath it. Halt (row untouched, still 'pending') until it lands or the window
+            // passes (crashed process), then restore as usual. A partial batch receipt whose failing
+            // request may still land (inFlight: true) is held the same way. Checked before prepare(),
+            // so a connector setup failure can never be what decides an in-flight row's fate.
+            const { rowCount } = await client.query(
+              `SELECT 1 FROM rollikey_snapshots
+                WHERE id = $1 AND status = 'pending'
+                  AND (after_state IS NULL OR (jsonb_typeof(after_state) = 'object' AND after_state->'inFlight' = 'true'::jsonb))
+                  AND created_at > now() - make_interval(secs => $2::double precision / 1000)`,
+              [listed.id, windowMs],
+            );
+            if (rowCount) {
+              throw new RollikeyError(
+                'in_flight',
+                `${listed.action_type} (snapshot ${listed.id}) may still be in flight; retry the revert once it lands (or after ${windowMs} ms)`,
+              );
+            }
+          }
           await deps.prepare?.(listed.action_type);
           // Atomic claim before any external call; the claimed row carries the freshest after_state.
           const { rows } = await client.query<SnapshotRow>(
@@ -152,10 +195,12 @@ export async function revertRun(deps: RevertDeps, runId: string, opts: RevertOpt
           );
           const snap = rows[0];
           if (!snap) continue; // resolved (e.g. failed) since we listed it
-          if (snap.action_type.startsWith('stripe.')) compensation = await deps.stripe.compensate(snap);
+          claimed = true;
+          // Ledger / queue reads of the inverses reuse this client: no nested pool checkout.
+          if (snap.action_type.startsWith('stripe.')) compensation = await deps.stripe.compensate(snap, client);
           else if (snap.action_type.startsWith('s3.')) compensation = await deps.s3.restore(snap, { onDrift });
           else if (snap.action_type.startsWith('github.')) compensation = await deps.github.restore(snap, { onDrift });
-          else if (snap.action_type.startsWith('slack.')) compensation = await deps.slack.compensate(snap);
+          else if (snap.action_type.startsWith('slack.')) compensation = await deps.slack.compensate(snap, client);
           else throw new RollikeyError('unknown_action', `No inverse for ${snap.action_type}`);
           await markReverted(client, snap.id, compensation, ['reverting']);
         }
@@ -165,7 +210,12 @@ export async function revertRun(deps: RevertDeps, runId: string, opts: RevertOpt
         await client.query('ROLLBACK').catch(() => {});
         const e = err as Error & { code?: string; details?: Record<string, unknown> };
         const details = e instanceof RollikeyError ? e.details : undefined;
-        await client.query(
+        // A step that failed before it was claimed keeps its status when it is an in-flight hold, or
+        // a receiptless 'pending' row (e.g. prepare() failed): the next revert checks it afresh
+        // (window, receipt) instead of finding a 'revert_failed' row that bypasses the hold.
+        const unclaimed = !claimed && !listed.action_type.startsWith('pg.');
+        const leavePending = unclaimed && (e.code === 'in_flight' || (listed.status === 'pending' && listed.after_state === null));
+        if (!leavePending) await client.query(
           `UPDATE rollikey_snapshots
               SET status = 'revert_failed',
                   error = CASE WHEN error = $4 THEN error ELSE $2 END,
@@ -183,11 +233,23 @@ export async function revertRun(deps: RevertDeps, runId: string, opts: RevertOpt
       }
     }
 
-    const remaining = haltedAt < 0 ? [] : snaps.slice(haltedAt).map((s) => s.seq);
-    return { runId, complete: haltedAt < 0, fenced: true, onDrift, emails, slack, steps, remaining, skipped, unrecallable };
+    // Authoritative completion check, still under the run lock: a late receipt or a reopen that
+    // landed while LIFO was running is not in the initial worklist, so `complete` is decided by
+    // what the ledger holds now, never by that worklist.
+    const { rows: left } = await client.query<{ seq: number }>(
+      `SELECT seq FROM rollikey_snapshots
+        WHERE run_id = $1 AND status IN ${REVERTABLE}
+          AND NOT (status = 'revert_failed' AND id::text = ANY($2::text[]))
+        ORDER BY seq DESC`,
+      [runId, skipped],
+    );
+    const remaining = left.map((r) => Number(r.seq));
+    return { runId, complete: haltedAt < 0 && remaining.length === 0, fenced: true, onDrift, emails, slack, steps, remaining, skipped, unrecallable };
   } finally {
-    if (locked) await client.query('SELECT pg_advisory_unlock(hashtext($1))', [runLockKey(runId)]).catch(() => {});
+    // Unlocking a lock that was never granted is a harmless no-op (returns false).
+    if (lockAttempted) await client.query('SELECT pg_advisory_unlock(hashtext($1))', [runLockKey(runId)]).catch(() => {});
     await client.query('RESET lock_timeout').catch(() => {});
+    client.off('error', onClientError);
     client.release();
   }
 }

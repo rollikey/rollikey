@@ -76,7 +76,7 @@ function estimate(args: Record<string, unknown>): { cents: number; items: number
 }
 
 export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromEnv()): McpServer {
-  const server = new McpServer({ name: 'rollikey', version: '0.1.2' }, { capabilities: { tools: {} } });
+  const server = new McpServer({ name: 'rollikey', version: '0.1.3' }, { capabilities: { tools: {} } });
   const { maxRows, maxAmountCents } = sp.config.gate;
 
   /** Pin the run when configured: the caller's runId is overwritten. */

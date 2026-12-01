@@ -7,7 +7,7 @@ import {
 import type pg from 'pg';
 import { z } from 'zod';
 import {
-  RollikeyError, assertRunId, completeAction, evaluateBulk, noteActionError, recordAction, type RestoreOptions, type SnapshotRow,
+  RollikeyError, assertRunId, completeAction, evaluateBulk, failAction, noteActionError, recordAction, rethrowLate, type RestoreOptions, type SnapshotRow,
 } from './ledger.js';
 
 const BUCKET = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
@@ -21,6 +21,10 @@ export const s3PutRequestSchema = z.object({
   body: z.string().max(5_000_000),
   encoding: z.enum(['utf8', 'base64']).default('utf8'),
   contentType: z.string().optional(),
+  cacheControl: z.string().max(1024).optional(),
+  contentDisposition: z.string().max(1024).optional(),
+  contentEncoding: z.string().max(256).optional(),
+  contentLanguage: z.string().max(256).optional(),
   metadata: z.record(z.string(), z.string()).optional(),
 });
 export const s3DeleteRequestSchema = z
@@ -49,6 +53,8 @@ export interface ObjectHead {
   contentDisposition?: string;
   contentEncoding?: string;
   contentLanguage?: string;
+  /** The Expires header exactly as S3 returns it (HTTP date). */
+  expires?: string;
   /** e.g. 'AES256' or 'aws:kms'. With SSE-KMS the ETag is not an MD5 of the bytes. */
   sse?: string;
 }
@@ -66,6 +72,37 @@ export interface S3ProxyDeps {
   maxBulkItems: number;
 }
 
+const expiresOf = (o: HeadObjectCommandOutput): string | undefined =>
+  o.ExpiresString || (o.Expires instanceof Date && !Number.isNaN(o.Expires.getTime()) ? o.Expires.toUTCString() : undefined);
+
+/** Every call to S3 is bounded: a hung request fails (and its row stays 'pending') instead of blocking forever. */
+export const S3_TIMEOUT_MS = 30_000;
+const bounded = () => ({ abortSignal: AbortSignal.timeout(S3_TIMEOUT_MS) });
+
+/** Standard headers a rewrite can change while keeping the ETag: captured, compared, restored and verified. */
+const HEADER_FIELDS = ['contentType', 'cacheControl', 'contentDisposition', 'contentEncoding', 'contentLanguage', 'expires'] as const;
+type HeaderField = (typeof HEADER_FIELDS)[number];
+const HEADER_NAMES: Record<HeaderField, string> = {
+  contentType: 'Content-Type', cacheControl: 'Cache-Control', contentDisposition: 'Content-Disposition',
+  contentEncoding: 'Content-Encoding', contentLanguage: 'Content-Language', expires: 'Expires',
+};
+type Headers = Partial<Record<HeaderField, string | null>>;
+/** Fields whose value differs (absent = absent); a field missing from `expected` (undefined) is not compared. */
+const headerDiff = (live: Headers, expected: Headers, onlyRecorded = false): HeaderField[] =>
+  HEADER_FIELDS.filter((f) => !(onlyRecorded && expected[f] === undefined) && !typeEq(live[f], expected[f]));
+
+/**
+ * The grants S3 reports for a bucket whose canned ACL is 'private': the owner alone, FULL_CONTROL.
+ * Built in the shape GetBucketAcl returns (the grantee carries the owner's ID / DisplayName only
+ * when the server reports them: MinIO reports neither).
+ */
+function privateGrants(owner: { ID?: string; DisplayName?: string }): unknown[] {
+  return [{
+    Grantee: { ...(owner.DisplayName ? { DisplayName: owner.DisplayName } : {}), ...(owner.ID ? { ID: owner.ID } : {}), Type: 'CanonicalUser' },
+    Permission: 'FULL_CONTROL',
+  }];
+}
+
 const toHead = (o: HeadObjectCommandOutput): ObjectHead => ({
   ...(o.ContentType ? { contentType: o.ContentType } : {}),
   contentLength: Number(o.ContentLength ?? 0),
@@ -75,6 +112,7 @@ const toHead = (o: HeadObjectCommandOutput): ObjectHead => ({
   ...(o.ContentDisposition ? { contentDisposition: o.ContentDisposition } : {}),
   ...(o.ContentEncoding ? { contentEncoding: o.ContentEncoding } : {}),
   ...(o.ContentLanguage ? { contentLanguage: o.ContentLanguage } : {}),
+  ...(expiresOf(o) ? { expires: expiresOf(o) } : {}),
   ...(o.ServerSideEncryption ? { sse: String(o.ServerSideEncryption) } : {}),
 });
 const isMissing = (e: unknown) => {
@@ -85,10 +123,24 @@ const isMissing = (e: unknown) => {
 const normMeta = (m: Record<string, string> | undefined) =>
   JSON.stringify(Object.entries(m ?? {}).map(([k, v]) => [k.toLowerCase(), v] as const).sort(([a], [b]) => a.localeCompare(b)));
 const metaEq = (a: Record<string, string> | undefined, b: Record<string, string> | undefined) => normMeta(a) === normMeta(b);
+/** Standard headers survive a metadata-only rewrite that keeps the ETag: compare them too (absent = absent). */
+const typeEq = (a: string | undefined | null, b: string | undefined | null) => (a ?? null) === (b ?? null);
 /** Order-insensitive comparison of bucket ACL grants. */
 const normGrants = (g: unknown[] | undefined) => JSON.stringify((g ?? []).map((x) => stableJson(x)).sort());
 const stableJson = (v: unknown): string => JSON.stringify(v, (_, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a.localeCompare(b))) : x));
 const encodeCopySource = (bucket: string, key: string) => `${bucket}/${key.split('/').map(encodeURIComponent).join('/')}`;
+const isLateSideEffect = (err: unknown) => err instanceof RollikeyError && err.code === 'late_side_effect';
+
+/**
+ * A definitive client rejection: HTTP 4xx other than 408 (Request Timeout) / 429 (Too Many Requests),
+ * on the first and only attempt, so S3 applied nothing. A 4xx after an SDK retry cannot prove that an
+ * earlier attempt (whose response was lost) did not land, so it is not definitive.
+ */
+export function isDefinitiveS3Rejection(err: unknown): boolean {
+  const m = (err as { $metadata?: { httpStatusCode?: number; attempts?: number } } | null)?.$metadata;
+  const status = m?.httpStatusCode;
+  return typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429 && (m?.attempts ?? 1) <= 1;
+}
 
 /** AWS S3 connector: vault-backed snapshots, bulk-delete / public-ACL gate, LIFO restore. */
 export class S3Proxy {
@@ -102,13 +154,13 @@ export class S3Proxy {
 
   async ensureBuckets(): Promise<void> {
     for (const b of [this.deps.defaultBucket, this.deps.vaultBucket]) {
-      try { await this.deps.s3.send(new HeadBucketCommand({ Bucket: b })); }
-      catch { await this.deps.s3.send(new CreateBucketCommand({ Bucket: b })).catch((e) => { if (!/BucketAlready/.test(String(e?.name))) throw e; }); }
+      try { await this.deps.s3.send(new HeadBucketCommand({ Bucket: b }), bounded()); }
+      catch { await this.deps.s3.send(new CreateBucketCommand({ Bucket: b }), bounded()).catch((e) => { if (!/BucketAlready/.test(String(e?.name))) throw e; }); }
     }
   }
 
   private async head(bucket: string, key: string): Promise<ObjectHead | null> {
-    try { return toHead(await this.deps.s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))); }
+    try { return toHead(await this.deps.s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }), bounded())); }
     catch (e) { if (isMissing(e)) return null; throw e; }
   }
 
@@ -122,7 +174,7 @@ export class S3Proxy {
         Bucket: this.deps.vaultBucket, Key: vaultKey, CopySource: encodeCopySource(bucket, key), MetadataDirective: 'COPY',
         // Vault exactly the version we just inspected, not one written in between.
         ...(head.etag ? { CopySourceIfMatch: `"${head.etag}"` } : {}),
-      }));
+      }), bounded());
     } catch (e) {
       const status = (e as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode;
       if (status === 412) throw new RollikeyError('object_changed', `s3://${bucket}/${key} changed while it was being vaulted; retry the call`);
@@ -142,18 +194,57 @@ export class S3Proxy {
       beforeState: { bucket, objects: [v] }, rowsAffected: 1, amountCents: 0,
     });
     const base = { runId: req.runId, seq: snap.seq, snapshotId: snap.id, amountCents: 0 as const };
+    let out: { ETag?: string | undefined };
     try {
-      const out = await this.deps.s3.send(new PutObjectCommand({
+      out = await this.deps.s3.send(new PutObjectCommand({
         Bucket: bucket, Key: req.key, Body: Buffer.from(req.body, req.encoding === 'base64' ? 'base64' : 'utf8'),
-        ...(req.contentType ? { ContentType: req.contentType } : {}), ...(req.metadata ? { Metadata: req.metadata } : {}),
-      }));
-      const etag = String(out.ETag ?? '').replace(/"/g, '');
-      // The user metadata the agent wrote is part of the receipt: revert compares it for drift.
-      const metadata = Object.fromEntries(Object.entries(req.metadata ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
-      await completeAction(this.deps.pool, snap.id, { bucket, key: req.key, etag, metadata });
-      return { status: 'applied', ...base, bucket, objects: 1, keys: [req.key], etag };
+        ...(req.contentType ? { ContentType: req.contentType } : {}), ...(req.cacheControl ? { CacheControl: req.cacheControl } : {}),
+        ...(req.contentDisposition ? { ContentDisposition: req.contentDisposition } : {}),
+        ...(req.contentEncoding ? { ContentEncoding: req.contentEncoding } : {}),
+        ...(req.contentLanguage ? { ContentLanguage: req.contentLanguage } : {}),
+        ...(req.metadata ? { Metadata: req.metadata } : {}),
+      }), bounded());
     } catch (err) {
-      await noteActionError(this.deps.pool, snap.id, (err as Error).message);
+      await this.s3CallFailed(snap.id, err);
+      throw err;
+    }
+    // Receipt, built only from the PUT itself: its ETag plus exactly the headers the agent sent.
+    // Never a follow-up HEAD, which could observe someone else's write made in between. revert()
+    // compares all of it for drift. S3 picks a default Content-Type when none is sent, so an
+    // unspecified one is left out of the receipt; it sets no default for the other standard headers,
+    // so an unspecified one is recorded as null (none).
+    const etag = String(out.ETag ?? '').replace(/"/g, '');
+    const metadata = Object.fromEntries(Object.entries(req.metadata ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+    await this.complete(snap.id, {
+      bucket, key: req.key, etag, metadata, ...(req.contentType ? { contentType: req.contentType } : {}),
+      cacheControl: req.cacheControl ?? null, contentDisposition: req.contentDisposition ?? null,
+      contentEncoding: req.contentEncoding ?? null, contentLanguage: req.contentLanguage ?? null, expires: null,
+    });
+    return { status: 'applied', ...base, bucket, objects: 1, keys: [req.key], etag };
+  }
+
+  /**
+   * The S3 call itself threw. A definitive 4xx rejection means S3 applied nothing: the row becomes
+   * 'failed' (revert() skips it). Anything else (timeout, network, 408 / 429 / 5xx) leaves the row
+   * 'pending' with no receipt, so revert() holds LIFO on it while it may still be in flight.
+   */
+  private async s3CallFailed(snapshotId: string, err: unknown, receipt?: unknown): Promise<void> {
+    const message = (err as Error).message;
+    if (receipt === undefined && isDefinitiveS3Rejection(err)) await failAction(this.deps.pool, snapshotId, message);
+    else await noteActionError(this.deps.pool, snapshotId, message, receipt);
+  }
+
+  /**
+   * S3 applied the call and returned its receipt. A late side effect is rethrown as is (the ledger
+   * already stored the receipt and flagged the row); on any other ledger error the receipt is kept
+   * on the still-'pending' row so revert() works from exactly what the agent wrote.
+   */
+  private async complete(snapshotId: string, receipt: Record<string, unknown>): Promise<void> {
+    try {
+      await completeAction(this.deps.pool, snapshotId, receipt);
+    } catch (err) {
+      if (isLateSideEffect(err)) throw err;
+      await noteActionError(this.deps.pool, snapshotId, (err as Error).message, receipt).catch(rethrowLate);
       throw err;
     }
   }
@@ -169,7 +260,7 @@ export class S3Proxy {
       keys = [];
       let token: string | undefined;
       do {
-        const page = await this.deps.s3.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: req.prefix, ContinuationToken: token }));
+        const page = await this.deps.s3.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: req.prefix, ContinuationToken: token }), bounded());
         keys.push(...(page.Contents ?? []).map((o) => o.Key!));
         token = page.NextContinuationToken;
       } while (token && keys.length <= limit);
@@ -190,17 +281,27 @@ export class S3Proxy {
       runId: req.runId, actionType: 's3.delete', target, status: 'pending', request: req, beforeState: { bucket, objects },
       rowsAffected: existing.length, amountCents: 0,
     });
-    try {
-      if (existing.length) {
-        const out = await this.deps.s3.send(new DeleteObjectsCommand({ Bucket: bucket, Delete: { Objects: existing.map((o) => ({ Key: o.key })), Quiet: true } }));
-        if (out.Errors?.length) throw new Error(`S3 delete errors: ${out.Errors.map((e) => `${e.Key}: ${e.Message}`).join('; ')}`);
+    if (existing.length) {
+      let out: { Errors?: { Key?: string; Message?: string }[]; Deleted?: { Key?: string }[] };
+      try {
+        out = await this.deps.s3.send(new DeleteObjectsCommand({ Bucket: bucket, Delete: { Objects: existing.map((o) => ({ Key: o.key })), Quiet: true } }), bounded());
+      } catch (err) {
+        await this.s3CallFailed(snap.id, err); // the whole call was rejected or its outcome is unknown
+        throw err;
       }
-      await completeAction(this.deps.pool, snap.id, { bucket, deleted: existing.map((o) => o.key) });
-      return { status: 'applied', runId: req.runId, seq: snap.seq, snapshotId: snap.id, bucket, objects: existing.length, keys: existing.map((o) => o.key), amountCents: 0 };
-    } catch (err) {
-      await noteActionError(this.deps.pool, snap.id, (err as Error).message);
-      throw err;
+      if (out.Errors?.length) {
+        // Receipt of a partially failed DeleteObjects: which keys are gone and which are not.
+        const failed = out.Errors.map((e) => String(e.Key));
+        const failedSet = new Set(failed);
+        // Quiet mode reports only errors: every other requested key was deleted.
+        const deleted = out.Deleted?.length ? out.Deleted.map((d) => String(d.Key)) : existing.map((o) => o.key).filter((k) => !failedSet.has(k));
+        const err = new Error(`S3 delete errors: ${out.Errors.map((e) => `${e.Key}: ${e.Message}`).join('; ')}`);
+        await this.s3CallFailed(snap.id, err, { bucket, deleted, failed });
+        throw err;
+      }
     }
+    await this.complete(snap.id, { bucket, deleted: existing.map((o) => o.key) });
+    return { status: 'applied', runId: req.runId, seq: snap.seq, snapshotId: snap.id, bucket, objects: existing.length, keys: existing.map((o) => o.key), amountCents: 0 };
   }
 
   async setBucketAcl(input: S3AclRequest): Promise<S3Result> {
@@ -208,7 +309,7 @@ export class S3Proxy {
     assertRunId(req.runId);
     const bucket = this.bucketOf(req.bucket);
     const isPublic = req.acl !== 'private';
-    const grants = await this.deps.s3.send(new GetBucketAclCommand({ Bucket: bucket })).catch(() => null);
+    const grants = await this.deps.s3.send(new GetBucketAclCommand({ Bucket: bucket }), bounded()).catch(() => null);
     const before = { bucket, owner: grants?.Owner ?? null, grants: grants?.Grants ?? [], objects: [] };
     if (isPublic) {
       const reason = `Public-exposure gate: setting bucket ACL "${req.acl}" would make "${bucket}" publicly accessible`;
@@ -217,15 +318,17 @@ export class S3Proxy {
     }
     const snap = await recordAction(this.deps.pool, { runId: req.runId, actionType: 's3.acl', target: `s3://${bucket}`, status: 'pending', request: req, beforeState: before, rowsAffected: 1, amountCents: 0 });
     try {
-      await this.deps.s3.send(new PutBucketAclCommand({ Bucket: bucket, ACL: 'private' }));
-      // Receipt: the ACL exactly as S3 reports it after our change (used for drift on revert).
-      const now = await this.deps.s3.send(new GetBucketAclCommand({ Bucket: bucket })).catch(() => null);
-      await completeAction(this.deps.pool, snap.id, { bucket, acl: 'private', ...(now ? { owner: now.Owner ?? null, grants: now.Grants ?? [] } : {}) });
-      return { status: 'applied', runId: req.runId, seq: snap.seq, snapshotId: snap.id, bucket, objects: 0, keys: [], amountCents: 0 };
+      await this.deps.s3.send(new PutBucketAclCommand({ Bucket: bucket, ACL: 'private' }), bounded());
     } catch (err) {
-      await noteActionError(this.deps.pool, snap.id, (err as Error).message);
+      await this.s3CallFailed(snap.id, err);
       throw err;
     }
+    // Receipt: the grants the canned 'private' ACL defines for the bucket owner read before the call,
+    // never a follow-up GET that could attribute an operator's edit made in between to the agent.
+    // Unknown owner (the prior ACL was unreadable): no grants are recorded, so revert() halts on it.
+    const owner = before.owner as { ID?: string; DisplayName?: string } | null;
+    await this.complete(snap.id, { bucket, acl: 'private', ...(owner ? { owner, grants: privateGrants(owner) } : {}) });
+    return { status: 'applied', runId: req.runId, seq: snap.seq, snapshotId: snap.id, bucket, objects: 0, keys: [], amountCents: 0 };
   }
 
   // ---- inverse used by revert() ----------------------------------------------------------------
@@ -234,22 +337,34 @@ export class S3Proxy {
     if (snap.action_type === 's3.acl') return this.restoreAcl(snap, opts);
     const before = snap.before_state as { bucket: string; objects: VaultedObject[] };
     const bucket = before.bucket;
-    const after = (snap.after_state ?? {}) as { etag?: string; metadata?: Record<string, string> };
+    const after = (snap.after_state ?? {}) as Headers & { etag?: string; metadata?: Record<string, string>; deleted?: string[]; failed?: string[] };
     const isPut = snap.action_type === 's3.put';
+    // Partial DeleteObjects receipt: keys S3 reported as failed (and not deleted) were never removed
+    // by the agent, so they are not the agent's to restore, whatever happened to them since.
+    const deletedKeys = new Set(after.deleted ?? []);
+    const notDeleted = new Set(isPut ? [] : (after.failed ?? []).filter((k) => !deletedKeys.has(k)));
 
     // Pass 1: HEAD every live key and decide, before mutating anything.
     type Plan = { obj: VaultedObject; action: 'copy' | 'delete' | 'skip'; drift: boolean; note?: string };
     const plan: Plan[] = [];
     for (const obj of [...before.objects].reverse()) { // LIFO inside the snapshot too
       if (!isPut && !obj.existed) continue; // never touch a key that was absent before the delete
+      if (notDeleted.has(obj.key)) { plan.push({ obj, action: 'skip', drift: false, note: 'S3 reported it was not deleted' }); continue; }
       const live = await this.head(bucket, obj.key);
-      const matchesBefore = obj.existed ? Boolean(live && live.etag === obj.head!.etag && metaEq(live.metadata, obj.head!.metadata)) : !live;
+      const matchesBefore = obj.existed
+        ? Boolean(live && live.etag === obj.head!.etag && metaEq(live.metadata, obj.head!.metadata) && headerDiff(live, obj.head!).length === 0)
+        : !live;
       if (matchesBefore) { plan.push({ obj, action: 'skip', drift: false, note: 'already in its Before State' }); continue; }
       const restoreAction = obj.existed ? 'copy' : 'delete';
       if (isPut) {
         // Expected live state: exactly what the agent wrote (known only once the put completed).
-        // Same bytes AND the same user metadata (a metadata-only rewrite keeps the etag).
-        const isAgentWrite = Boolean(live && after.etag && live.etag === after.etag && (after.metadata === undefined || metaEq(live.metadata, after.metadata)));
+        // Same bytes AND the same user metadata and standard headers (a metadata-only rewrite keeps
+        // the etag). A header the receipt does not record (older receipts) is not compared.
+        const isAgentWrite = Boolean(
+          live && after.etag && live.etag === after.etag
+            && (after.metadata === undefined || metaEq(live.metadata, after.metadata))
+            && headerDiff(live, after, true).length === 0,
+        );
         plan.push({ obj, action: restoreAction, drift: !isAgentWrite });
       } else {
         // Deleted by the agent: still absent is expected; a re-created key is someone else's newer write.
@@ -273,13 +388,25 @@ export class S3Proxy {
     for (const { obj, action } of plan) {
       if (action === 'skip') { unchanged.push(obj.key); continue; }
       if (action === 'delete') {
-        await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: obj.key }));
+        await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: obj.key }), bounded());
         removed.push(obj.key);
         continue;
       }
-      await s3.send(new CopyObjectCommand({ Bucket: bucket, Key: obj.key, CopySource: encodeCopySource(vaultBucket, obj.vaultKey!), MetadataDirective: 'COPY' }));
-      const now = await this.head(bucket, obj.key);
       const orig = obj.head!;
+      // REPLACE with every saved header written explicitly: the restored object carries exactly the
+      // vaulted metadata and standard headers. (A copy never carries a per-object ACL: S3 resets it.)
+      const expires = orig.expires ? new Date(orig.expires) : undefined;
+      await s3.send(new CopyObjectCommand({
+        Bucket: bucket, Key: obj.key, CopySource: encodeCopySource(vaultBucket, obj.vaultKey!), MetadataDirective: 'REPLACE',
+        Metadata: orig.metadata,
+        ...(orig.contentType ? { ContentType: orig.contentType } : {}),
+        ...(orig.cacheControl ? { CacheControl: orig.cacheControl } : {}),
+        ...(orig.contentDisposition ? { ContentDisposition: orig.contentDisposition } : {}),
+        ...(orig.contentEncoding ? { ContentEncoding: orig.contentEncoding } : {}),
+        ...(orig.contentLanguage ? { ContentLanguage: orig.contentLanguage } : {}),
+        ...(expires && !Number.isNaN(expires.getTime()) ? { Expires: expires } : {}),
+      }), bounded());
+      const now = await this.head(bucket, obj.key);
       // Multipart ("-" in the ETag) and SSE-KMS ETags are not content hashes: a correct copy may get a new one.
       const etagComparable = !orig.etag.includes('-') && orig.sse !== 'aws:kms' && now?.sse !== 'aws:kms';
       if (!now || now.contentLength !== orig.contentLength || (etagComparable && now.etag !== orig.etag)) {
@@ -288,10 +415,16 @@ export class S3Proxy {
       if (!metaEq(now.metadata, orig.metadata)) {
         throw new RollikeyError('restore_mismatch', `Restored ${obj.key} does not carry the vaulted user metadata`);
       }
+      const off = headerDiff(now, orig);
+      if (off.length > 0) {
+        const f = off[0]!;
+        throw new RollikeyError('restore_mismatch', `Restored ${obj.key} has ${HEADER_NAMES[f]} ${now[f] ?? '(none)'}, not the vaulted ${orig[f] ?? '(none)'}`);
+      }
       restored.push(obj.key);
     }
     return {
       type: isPut ? 's3_put_reverted' : 's3_objects_restored', bucket, restored, removed, unchanged, drifted,
+      ...(notDeleted.size ? { notDeleted: [...notDeleted] } : {}),
       ...(drifted.length ? { overwritten: true } : {}),
     };
   }
@@ -299,7 +432,8 @@ export class S3Proxy {
   /**
    * Put the bucket's saved ACL (owner + grants) back. Fails closed when the prior ACL was never
    * read (nothing trustworthy to restore). Under onDrift 'halt' the live ACL must still be the one
-   * the agent left (after_state); the restored ACL is read back and verified.
+   * the agent left (after_state); without that receipt drift cannot be ruled out, so it halts too.
+   * The restored ACL is read back and verified.
    */
   private async restoreAcl(snap: SnapshotRow, opts: RestoreOptions): Promise<Record<string, unknown>> {
     const before = snap.before_state as { bucket: string; owner: { ID?: string; DisplayName?: string } | null; grants: unknown[] };
@@ -307,11 +441,20 @@ export class S3Proxy {
     if (!before.owner || !before.grants?.length) {
       throw new RollikeyError('acl_not_restorable', `The prior ACL of s3://${before.bucket} could not be read when the action ran; restore it manually (or skip this step)`);
     }
-    const live = await this.deps.s3.send(new GetBucketAclCommand({ Bucket: before.bucket }));
+    const live = await this.deps.s3.send(new GetBucketAclCommand({ Bucket: before.bucket }), bounded());
     if (normGrants(live.Grants) === normGrants(before.grants)) {
       return { type: 'acl_restored', bucket: before.bucket, grants: before.grants.length, note: 'already in its Before State' };
     }
-    const drifted = Boolean(after?.grants) && normGrants(live.Grants) !== normGrants(after!.grants);
+    const receipt = Array.isArray(after?.grants) ? after!.grants : null;
+    if (!receipt && opts.onDrift === 'halt') {
+      throw new RollikeyError(
+        'acl_drift',
+        `The ACL the agent left on s3://${before.bucket} was never recorded, so a later change cannot be ruled out; halted without touching S3. ` +
+          `Review, then revert with { onDrift: 'overwrite' } to restore the saved ACL anyway`,
+        { drifted: [before.bucket], bucket: before.bucket, reason: 'missing_after_state' },
+      );
+    }
+    const drifted = !receipt || normGrants(live.Grants) !== normGrants(receipt);
     if (drifted && opts.onDrift === 'halt') {
       throw new RollikeyError(
         'acl_drift',
@@ -322,8 +465,8 @@ export class S3Proxy {
     await this.deps.s3.send(new PutBucketAclCommand({
       Bucket: before.bucket,
       AccessControlPolicy: { Owner: before.owner, Grants: before.grants as never },
-    }));
-    const now = await this.deps.s3.send(new GetBucketAclCommand({ Bucket: before.bucket }));
+    }), bounded());
+    const now = await this.deps.s3.send(new GetBucketAclCommand({ Bucket: before.bucket }), bounded());
     if (normGrants(now.Grants) !== normGrants(before.grants)) {
       throw new RollikeyError('restore_mismatch', `The restored ACL of s3://${before.bucket} does not match the saved grants`);
     }

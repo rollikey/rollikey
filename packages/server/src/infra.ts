@@ -23,6 +23,9 @@ export function assertTestStripeKey(key: string): void {
 
 export function createInfra(): Infra {
   const pool = new pg.Pool({ connectionString: config.databaseUrl, max: 20, connectionTimeoutMillis: 10_000 });
+  // An idle client dropped by the server (restart, failover, idle timeout) emits 'error' on the
+  // pool; without a listener that would crash the process. The pool discards the client itself.
+  pool.on('error', (err) => console.error(`[rollikey] idle Postgres connection error: ${err.message}`));
   const redis = new Redis(config.redisUrl, { maxRetriesPerRequest: 3, lazyConnect: false });
   const mailer = nodemailer.createTransport({
     host: config.smtp.host,

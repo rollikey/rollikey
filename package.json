@@ -1,6 +1,6 @@
 {
   "name": "rollikey-monorepo",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "description": "Rollikey: blast-radius gate, staging airlock and deterministic revert for AI agent actions",
   "license": "ISC",
