@@ -110,7 +110,9 @@ export class GitHubProxy {
 
   /** Public so drills / tests can read live state straight from the (sandbox) API. */
   async readItem(repo: string, number: number, kind: 'issue' | 'pull'): Promise<ItemState> {
-    const j = await this.api<any>('GET', repo, `${kind === 'pull' ? 'pulls' : 'issues'}/${number}`);
+    return this.toItem(await this.api<any>('GET', repo, `${kind === 'pull' ? 'pulls' : 'issues'}/${number}`), kind);
+  }
+  private toItem(j: any, kind: 'issue' | 'pull'): ItemState {
     return {
       number: j.number, title: j.title, body: j.body ?? null, state: j.state,
       labels: (j.labels ?? []).map((l: any) => (typeof l === 'string' ? l : l.name)),
@@ -147,13 +149,14 @@ export class GitHubProxy {
     const items: ItemState[] = [];
     for (const n of numbers) items.push(await this.readItem(repo, n, kind));
     const snap = await recordAction(this.deps.pool, { runId: req.runId, actionType, target: repo, status: 'pending', request: req, beforeState: { repo, kind, items }, rowsAffected: items.length, amountCents: 0 });
-    // Exact receipts: every item we PATCHed, as GitHub reported it right after our PATCH.
+    // Exact receipts: every item we PATCHed, exactly as GitHub returned it in the PATCH response
+    // (no follow-up GET, which could observe someone else's edit made in between).
     const done: ItemState[] = [];
     const fields = Object.keys(req.patch);
     try {
       for (const n of numbers) {
-        await this.api('PATCH', repo, `${kind === 'pull' ? 'pulls' : 'issues'}/${n}`, req.patch);
-        done.push(await this.readItem(repo, n, kind));
+        const res = await this.api<any>('PATCH', repo, `${kind === 'pull' ? 'pulls' : 'issues'}/${n}`, req.patch);
+        done.push(res && typeof res === 'object' && typeof res.number === 'number' ? this.toItem(res, kind) : await this.readItem(repo, n, kind));
       }
       await completeAction(this.deps.pool, snap.id, { repo, kind, fields, items: done });
       return { status: 'applied', runId: req.runId, seq: snap.seq, snapshotId: snap.id, repo, items: done.length, numbers, amountCents: 0 };

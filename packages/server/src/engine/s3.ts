@@ -81,6 +81,13 @@ const isMissing = (e: unknown) => {
   const x = e as { name?: string; $metadata?: { httpStatusCode?: number } };
   return x.name === 'NotFound' || x.name === 'NoSuchKey' || x.$metadata?.httpStatusCode === 404;
 };
+/** S3 returns user-metadata keys lower-cased: compare case-insensitively on keys, exactly on values. */
+const normMeta = (m: Record<string, string> | undefined) =>
+  JSON.stringify(Object.entries(m ?? {}).map(([k, v]) => [k.toLowerCase(), v] as const).sort(([a], [b]) => a.localeCompare(b)));
+const metaEq = (a: Record<string, string> | undefined, b: Record<string, string> | undefined) => normMeta(a) === normMeta(b);
+/** Order-insensitive comparison of bucket ACL grants. */
+const normGrants = (g: unknown[] | undefined) => JSON.stringify((g ?? []).map((x) => stableJson(x)).sort());
+const stableJson = (v: unknown): string => JSON.stringify(v, (_, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a.localeCompare(b))) : x));
 const encodeCopySource = (bucket: string, key: string) => `${bucket}/${key.split('/').map(encodeURIComponent).join('/')}`;
 
 /** AWS S3 connector: vault-backed snapshots, bulk-delete / public-ACL gate, LIFO restore. */
@@ -141,7 +148,9 @@ export class S3Proxy {
         ...(req.contentType ? { ContentType: req.contentType } : {}), ...(req.metadata ? { Metadata: req.metadata } : {}),
       }));
       const etag = String(out.ETag ?? '').replace(/"/g, '');
-      await completeAction(this.deps.pool, snap.id, { bucket, key: req.key, etag });
+      // The user metadata the agent wrote is part of the receipt: revert compares it for drift.
+      const metadata = Object.fromEntries(Object.entries(req.metadata ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+      await completeAction(this.deps.pool, snap.id, { bucket, key: req.key, etag, metadata });
       return { status: 'applied', ...base, bucket, objects: 1, keys: [req.key], etag };
     } catch (err) {
       await noteActionError(this.deps.pool, snap.id, (err as Error).message);
@@ -209,7 +218,9 @@ export class S3Proxy {
     const snap = await recordAction(this.deps.pool, { runId: req.runId, actionType: 's3.acl', target: `s3://${bucket}`, status: 'pending', request: req, beforeState: before, rowsAffected: 1, amountCents: 0 });
     try {
       await this.deps.s3.send(new PutBucketAclCommand({ Bucket: bucket, ACL: 'private' }));
-      await completeAction(this.deps.pool, snap.id, { bucket, acl: 'private' });
+      // Receipt: the ACL exactly as S3 reports it after our change (used for drift on revert).
+      const now = await this.deps.s3.send(new GetBucketAclCommand({ Bucket: bucket })).catch(() => null);
+      await completeAction(this.deps.pool, snap.id, { bucket, acl: 'private', ...(now ? { owner: now.Owner ?? null, grants: now.Grants ?? [] } : {}) });
       return { status: 'applied', runId: req.runId, seq: snap.seq, snapshotId: snap.id, bucket, objects: 0, keys: [], amountCents: 0 };
     } catch (err) {
       await noteActionError(this.deps.pool, snap.id, (err as Error).message);
@@ -220,10 +231,10 @@ export class S3Proxy {
   // ---- inverse used by revert() ----------------------------------------------------------------
   async restore(snap: SnapshotRow, opts: RestoreOptions = { onDrift: 'halt' }): Promise<Record<string, unknown>> {
     const { s3, vaultBucket } = this.deps;
-    if (snap.action_type === 's3.acl') return this.restoreAcl(snap);
+    if (snap.action_type === 's3.acl') return this.restoreAcl(snap, opts);
     const before = snap.before_state as { bucket: string; objects: VaultedObject[] };
     const bucket = before.bucket;
-    const after = (snap.after_state ?? {}) as { etag?: string };
+    const after = (snap.after_state ?? {}) as { etag?: string; metadata?: Record<string, string> };
     const isPut = snap.action_type === 's3.put';
 
     // Pass 1: HEAD every live key and decide, before mutating anything.
@@ -232,12 +243,13 @@ export class S3Proxy {
     for (const obj of [...before.objects].reverse()) { // LIFO inside the snapshot too
       if (!isPut && !obj.existed) continue; // never touch a key that was absent before the delete
       const live = await this.head(bucket, obj.key);
-      const matchesBefore = obj.existed ? Boolean(live && live.etag === obj.head!.etag) : !live;
+      const matchesBefore = obj.existed ? Boolean(live && live.etag === obj.head!.etag && metaEq(live.metadata, obj.head!.metadata)) : !live;
       if (matchesBefore) { plan.push({ obj, action: 'skip', drift: false, note: 'already in its Before State' }); continue; }
       const restoreAction = obj.existed ? 'copy' : 'delete';
       if (isPut) {
         // Expected live state: exactly what the agent wrote (known only once the put completed).
-        const isAgentWrite = Boolean(live && after.etag && live.etag === after.etag);
+        // Same bytes AND the same user metadata (a metadata-only rewrite keeps the etag).
+        const isAgentWrite = Boolean(live && after.etag && live.etag === after.etag && (after.metadata === undefined || metaEq(live.metadata, after.metadata)));
         plan.push({ obj, action: restoreAction, drift: !isAgentWrite });
       } else {
         // Deleted by the agent: still absent is expected; a re-created key is someone else's newer write.
@@ -273,6 +285,9 @@ export class S3Proxy {
       if (!now || now.contentLength !== orig.contentLength || (etagComparable && now.etag !== orig.etag)) {
         throw new RollikeyError('restore_mismatch', `Restored ${obj.key} does not match the vaulted original (etag ${now?.etag} vs ${orig.etag}, ${now?.contentLength} vs ${orig.contentLength} bytes)`);
       }
+      if (!metaEq(now.metadata, orig.metadata)) {
+        throw new RollikeyError('restore_mismatch', `Restored ${obj.key} does not carry the vaulted user metadata`);
+      }
       restored.push(obj.key);
     }
     return {
@@ -281,16 +296,37 @@ export class S3Proxy {
     };
   }
 
-  /** Put the bucket's saved ACL (owner + grants) back. */
-  private async restoreAcl(snap: SnapshotRow): Promise<Record<string, unknown>> {
+  /**
+   * Put the bucket's saved ACL (owner + grants) back. Fails closed when the prior ACL was never
+   * read (nothing trustworthy to restore). Under onDrift 'halt' the live ACL must still be the one
+   * the agent left (after_state); the restored ACL is read back and verified.
+   */
+  private async restoreAcl(snap: SnapshotRow, opts: RestoreOptions): Promise<Record<string, unknown>> {
     const before = snap.before_state as { bucket: string; owner: { ID?: string; DisplayName?: string } | null; grants: unknown[] };
+    const after = (snap.after_state ?? null) as { grants?: unknown[] } | null;
     if (!before.owner || !before.grants?.length) {
-      return { type: 'acl_not_restorable', bucket: before.bucket, note: 'The prior ACL could not be read when the action ran; nothing saved to restore' };
+      throw new RollikeyError('acl_not_restorable', `The prior ACL of s3://${before.bucket} could not be read when the action ran; restore it manually (or skip this step)`);
+    }
+    const live = await this.deps.s3.send(new GetBucketAclCommand({ Bucket: before.bucket }));
+    if (normGrants(live.Grants) === normGrants(before.grants)) {
+      return { type: 'acl_restored', bucket: before.bucket, grants: before.grants.length, note: 'already in its Before State' };
+    }
+    const drifted = Boolean(after?.grants) && normGrants(live.Grants) !== normGrants(after!.grants);
+    if (drifted && opts.onDrift === 'halt') {
+      throw new RollikeyError(
+        'acl_drift',
+        `The ACL of s3://${before.bucket} changed after the agent's s3.acl; halted without touching S3. Review, then revert with { onDrift: 'overwrite' } to restore the saved ACL anyway`,
+        { drifted: [before.bucket], bucket: before.bucket },
+      );
     }
     await this.deps.s3.send(new PutBucketAclCommand({
       Bucket: before.bucket,
       AccessControlPolicy: { Owner: before.owner, Grants: before.grants as never },
     }));
-    return { type: 'acl_restored', bucket: before.bucket, grants: before.grants.length };
+    const now = await this.deps.s3.send(new GetBucketAclCommand({ Bucket: before.bucket }));
+    if (normGrants(now.Grants) !== normGrants(before.grants)) {
+      throw new RollikeyError('restore_mismatch', `The restored ACL of s3://${before.bucket} does not match the saved grants`);
+    }
+    return { type: 'acl_restored', bucket: before.bucket, grants: before.grants.length, ...(drifted ? { overwritten: true } : {}) };
   }
 }

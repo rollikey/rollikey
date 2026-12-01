@@ -8,6 +8,19 @@ import { RollikeyError, assertRunId, completeAction, evaluateBulk, failAction, l
 export class SlackRejectedError extends Error {
   constructor(message: string, readonly slackError?: string) { super(message); this.name = 'SlackRejectedError'; }
 }
+/** Slack answered ok:false with an error that does not prove non-delivery (e.g. internal_error). */
+export class SlackApiError extends Error {
+  constructor(message: string, readonly slackError?: string) { super(message); this.name = 'SlackApiError'; }
+}
+
+/**
+ * Slack Web API error codes that prove the message was NOT delivered. Anything else
+ * (internal_error, fatal_error, request_timeout, unknown codes) is ambiguous: the post may exist.
+ */
+export const DEFINITIVE_SLACK_ERRORS: ReadonlySet<string> = new Set([
+  'channel_not_found', 'not_in_channel', 'is_archived', 'msg_too_long', 'no_text', 'invalid_auth', 'not_authed',
+  'account_inactive', 'token_revoked', 'missing_scope', 'ratelimited', 'invalid_arguments',
+]);
 interface Delivered { ts: string; channelId: string }
 
 export const slackPostSchema = z.object({
@@ -92,6 +105,12 @@ export class SlackProxy {
            VALUES ($1, 'held', $2, $3, $4, $5, now() + make_interval(secs => $6)) RETURNING *`,
           [req.runId, channel, req.text, req.threadTs ?? null, reasons.join('; '), this.deps.holdSeconds]);
         row = rows[0]!;
+        // Link the queue row to its snapshot in the same transaction: there is never a held post
+        // whose snapshot lacks the queueId revert() needs.
+        const linked = await client.query(
+          `UPDATE rollikey_snapshots SET status = 'applied', after_state = $2, error = NULL WHERE id = $1 AND status = 'pending'`,
+          [snap.id, JSON.stringify({ mode: 'airlock', queueId: row.id, channel, releaseAt: row.release_at, reasons })]);
+        if (linked.rowCount !== 1) throw new RollikeyError('state_changed', `Snapshot ${snap.id} is no longer pending; the post was not queued`);
         await redis.set(slackHoldKey(row.id), req.runId, 'EX', redisHoldSeconds(this.deps.holdSeconds));
         await client.query('COMMIT');
       } catch (err) {
@@ -101,8 +120,6 @@ export class SlackProxy {
       } finally {
         client.release();
       }
-      // Queued. If the ledger update fails, the row stays 'pending' and revert() cancels by run.
-      await completeAction(pool, snap.id, { mode: 'airlock', queueId: row.id, channel, releaseAt: row.release_at, reasons });
       return { status: 'held', ...base, id: row.id, releaseAt: row.release_at, reasons };
     }
     let sent: Delivered;
@@ -164,7 +181,11 @@ export class SlackProxy {
       method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8', authorization: `Bearer ${this.deps.botToken}` }, body: JSON.stringify(body),
     });
     const j = (await res.json()) as { ok: boolean; error?: string } & Record<string, unknown>;
-    if (!j.ok) throw new SlackRejectedError(`Slack ${method} failed: ${j.error ?? res.status}`, j.error);
+    if (!j.ok) {
+      const message = `Slack ${method} failed: ${j.error ?? res.status}`;
+      if (j.error && DEFINITIVE_SLACK_ERRORS.has(j.error)) throw new SlackRejectedError(message, j.error);
+      throw new SlackApiError(message, j.error);
+    }
     return j;
   }
 
@@ -173,7 +194,7 @@ export class SlackProxy {
       try {
         await this.slackApi('chat.delete', { channel, ts });
       } catch (err) {
-        if (err instanceof SlackRejectedError && err.slackError === 'message_not_found') {
+        if ((err as { slackError?: string }).slackError === 'message_not_found') {
           return { type: 'slack_message_deleted', channel, ts, note: 'Message was already gone' };
         }
         throw err;
@@ -181,20 +202,25 @@ export class SlackProxy {
       return { type: 'slack_message_deleted', channel, ts };
     }
     if (this.deps.webhookUrl || ts.startsWith('webhook:')) {
-      throw new RollikeyError('not_compensable', `Message posted via incoming webhook cannot be deleted; remove it from #${channel} manually`);
+      // Like an SMTP email that already left: unrecallable. Reported, never a LIFO halt, so the
+      // earlier Postgres / Stripe / S3 steps of the run still get reverted.
+      return {
+        type: 'webhook_already_sent', unrecallable: true, channel, ts,
+        note: `Posted via incoming webhook; it cannot be deleted. Remove it from #${channel} manually if needed`,
+      };
     }
     await this.deps.pool.query(`UPDATE rollikey_slack_sink SET deleted = true WHERE ts = $1`, [ts]);
     return { type: 'slack_message_deleted', channel, ts, backend: 'sink' };
   }
 
   // ---- airlock -----------------------------------------------------------------------------------
-  async cancelRun(runId: string): Promise<{ cancelled: string[]; alreadySent: string[]; inFlight: string[] }> {
-    const { pool, redis } = this.deps;
-    const { rows } = await pool.query<{ id: string }>(
+  async cancelRun(runId: string, db: pg.Pool | pg.PoolClient = this.deps.pool): Promise<{ cancelled: string[]; alreadySent: string[]; inFlight: string[] }> {
+    const { redis } = this.deps;
+    const { rows } = await db.query<{ id: string }>(
       `UPDATE rollikey_slack_queue SET status = 'cancelled', cancelled_at = now() WHERE run_id = $1 AND status = 'held' RETURNING id`, [runId]);
     const cancelled = rows.map((r) => r.id);
     await delHolds(redis, cancelled.map(slackHoldKey), this.deps.log);
-    const { rows: sent } = await pool.query<{ id: string; status: string }>(
+    const { rows: sent } = await db.query<{ id: string; status: string }>(
       `SELECT id, status FROM rollikey_slack_queue WHERE run_id = $1 AND status IN ('releasing', 'released') ORDER BY created_at`, [runId]);
     return { cancelled, alreadySent: sent.map((r) => r.id), inFlight: sent.filter((r) => r.status === 'releasing').map((r) => r.id) };
   }
@@ -214,8 +240,12 @@ export class SlackProxy {
       const message = (err as Error).message;
       if (err instanceof SlackRejectedError) {
         const giveUp = msg.attempts >= MAX_ATTEMPTS;
+        // A run fenced while we were sending never goes back to 'held': the post is cancelled.
         await pool.query(
-          `UPDATE rollikey_slack_queue SET status = $2, error = $3, release_at = now() + make_interval(secs => $4), releasing_at = NULL
+          `UPDATE rollikey_slack_queue
+              SET status = CASE WHEN ${notFencedSql('rollikey_slack_queue')} THEN $2 ELSE 'cancelled' END,
+                  cancelled_at = CASE WHEN ${notFencedSql('rollikey_slack_queue')} THEN cancelled_at ELSE now() END,
+                  error = $3, release_at = now() + make_interval(secs => $4), releasing_at = NULL
             WHERE id = $1 AND status = 'releasing'`,
           [id, giveUp ? 'failed' : 'held', message, 10 * msg.attempts]).catch(() => {});
       } else {
@@ -238,7 +268,11 @@ export class SlackProxy {
 
   async releaseDue(limit = 25): Promise<number> {
     const { pool, redis } = this.deps;
-    const { rows } = await pool.query<{ id: string }>(`SELECT id FROM rollikey_slack_queue WHERE status = 'held' AND release_at <= now() ORDER BY release_at LIMIT $1`, [limit]);
+    // Fenced rows are filtered inside the LIMIT, so they can never starve unrelated runs.
+    const { rows } = await pool.query<{ id: string }>(
+      `SELECT id FROM rollikey_slack_queue
+        WHERE status = 'held' AND release_at <= now() AND ${notFencedSql('rollikey_slack_queue')}
+        ORDER BY release_at LIMIT $1`, [limit]);
     let n = 0;
     for (const { id } of rows) {
       if (await redis.exists(slackHoldKey(id))) continue;

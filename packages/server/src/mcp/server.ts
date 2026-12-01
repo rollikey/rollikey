@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { emailRequestSchema } from '../engine/airlock.js';
 import type { Rollikey } from '../engine/index.js';
-import { RUN_ID_PATTERN } from '../engine/ledger.js';
+import { RUN_ID_PATTERN, recordAction, type ActionType } from '../engine/ledger.js';
 import { deleteRequestSchema, updateRequestSchema } from '../engine/postgres.js';
 import { authorizeHoldSchema, captureHoldsSchema, refundRequestSchema } from '../engine/stripe.js';
 import { s3AclRequestSchema, s3DeleteRequestSchema, s3PutRequestSchema } from '../engine/s3.js';
@@ -65,6 +65,9 @@ export function mcpGuardsFromEnv(env: NodeJS.ProcessEnv = process.env): McpGuard
   };
 }
 
+/** Ledger statuses whose size still counts against a run cap (reverted / failed / blocked do not). */
+const LIVE_STATUSES = `('applied', 'pending', 'reverting', 'revert_failed')`;
+
 /** Size of one call that is known before it runs: requested cents and number of items named. */
 function estimate(args: Record<string, unknown>): { cents: number; items: number } {
   const cents = typeof args.amountCents === 'number' ? args.amountCents : 0;
@@ -73,32 +76,44 @@ function estimate(args: Record<string, unknown>): { cents: number; items: number
 }
 
 export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromEnv()): McpServer {
-  const server = new McpServer({ name: 'rollikey', version: '0.1.1' }, { capabilities: { tools: {} } });
+  const server = new McpServer({ name: 'rollikey', version: '0.1.2' }, { capabilities: { tools: {} } });
   const { maxRows, maxAmountCents } = sp.config.gate;
 
   /** Pin the run when configured: the caller's runId is overwritten. */
   const withRun = <A extends { runId: string }>(args: A): A => (guards.pinnedRunId ? { ...args, runId: guards.pinnedRunId } : args);
-  /** Cumulative per-run caps, checked against the ledger before a mutating call. */
-  const capped = async (args: { runId: string } & Record<string, unknown>): Promise<{ status: 'blocked'; runId: string; reason: string; amountCents: number } | null> => {
+  type CapBlock = { status: 'blocked'; runId: string; seq: number; snapshotId: string; rowsMatched: number; amountCents: number; reason: string };
+  /**
+   * Cumulative per-run caps, checked against the ledger before a mutating call. Totals count every
+   * live ledger row (applied / pending / reverting / revert_failed) plus the run's queued or sent
+   * airlock emails. A refusal is recorded as a 'blocked' snapshot, like any gate block.
+   */
+  const capped = async (actionType: ActionType, args: { runId: string } & Record<string, unknown>): Promise<CapBlock | null> => {
     if (!guards.maxRunCents && !guards.maxRunItems) return null;
-    const { rows } = await sp.infra.pool.query<{ cents: string; items: string }>(
-      `SELECT COALESCE(sum(amount_cents), 0) AS cents, COALESCE(sum(rows_affected), 0) AS items
-         FROM rollikey_snapshots WHERE run_id = $1 AND status IN ('applied', 'pending', 'revert_failed')`,
+    const { rows } = await sp.infra.pool.query<{ cents: string; items: string; emails: string }>(
+      `SELECT (SELECT COALESCE(sum(amount_cents), 0) FROM rollikey_snapshots WHERE run_id = $1 AND status IN ${LIVE_STATUSES}) AS cents,
+              (SELECT COALESCE(sum(rows_affected), 0) FROM rollikey_snapshots WHERE run_id = $1 AND status IN ${LIVE_STATUSES}) AS items,
+              (SELECT count(*) FROM rollikey_airlock_queue WHERE run_id = $1 AND status IN ('held', 'releasing', 'released')) AS emails`,
       [args.runId],
     );
     const next = estimate(args);
     const cents = Number(rows[0]!.cents) + next.cents;
-    const items = Number(rows[0]!.items) + next.items;
+    const items = Number(rows[0]!.items) + Number(rows[0]!.emails) + next.items;
     const reasons: string[] = [];
     if (guards.maxRunCents && cents > guards.maxRunCents) reasons.push(`run would move $${(cents / 100).toFixed(2)} (cap $${(guards.maxRunCents / 100).toFixed(2)} per run)`);
     if (guards.maxRunItems && items > guards.maxRunItems) reasons.push(`run would touch ${items} items (cap ${guards.maxRunItems} per run)`);
-    return reasons.length ? { status: 'blocked', runId: args.runId, reason: `Run cap: ${reasons.join('; ')}`, amountCents: next.cents } : null;
+    if (!reasons.length) return null;
+    const reason = `Run cap: ${reasons.join('; ')}`;
+    const snap = await recordAction(sp.infra.pool, {
+      runId: args.runId, actionType, target: 'run-cap', status: 'blocked', request: args, beforeState: {},
+      rowsAffected: next.items, amountCents: next.cents, blockReason: reason,
+    });
+    return { status: 'blocked', runId: args.runId, seq: snap.seq, snapshotId: snap.id, rowsMatched: next.items, amountCents: next.cents, reason };
   };
   /** Mutating tool body: pinned run + run caps, then the engine call. */
-  const mutate = <A extends { runId: string }>(fn: (a: A) => Promise<unknown>) => (args: A) =>
+  const mutate = <A extends { runId: string }>(actionType: ActionType, fn: (a: A) => Promise<unknown>) => (args: A) =>
     guard(async () => {
       const a = withRun(args);
-      return (await capped(a as A & Record<string, unknown>)) ?? fn(a);
+      return (await capped(actionType, a as A & Record<string, unknown>)) ?? fn(a);
     });
   const gateNote = `Blocked if it affects more than ${maxRows} rows or moves more than $${maxAmountCents / 100} in one call; the Before State is snapshotted so the run can be reverted.`;
 
@@ -110,7 +125,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       inputSchema: updateRequestSchema.extend({ runId }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    mutate((args) => sp.updateRows(args)),
+    mutate('pg.update', (args) => sp.updateRows(args)),
   );
 
   server.registerTool(
@@ -121,7 +136,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       inputSchema: deleteRequestSchema.extend({ runId }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    mutate((args) => sp.deleteRows(args)),
+    mutate('pg.delete', (args) => sp.deleteRows(args)),
   );
 
   server.registerTool(
@@ -132,7 +147,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       inputSchema: refundRequestSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    mutate((args) => sp.refund(args)),
+    mutate('stripe.refund', (args) => sp.refund(args)),
   );
 
   server.registerTool(
@@ -143,7 +158,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       inputSchema: authorizeHoldSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    mutate((args) => sp.authorizeHold(args)),
+    mutate('stripe.authorize_hold', (args) => sp.authorizeHold(args)),
   );
 
   if (!guards.hideOperatorTools) server.registerTool(
@@ -165,7 +180,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       inputSchema: emailRequestSchema,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    mutate((args) => sp.sendEmail(args)),
+    mutate('email.send', (args) => sp.sendEmail(args)),
   );
 
 
@@ -180,7 +195,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       inputSchema: s3PutRequestSchema.extend({ runId }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    mutate((args) => sp.putObject(args)),
+    mutate('s3.put', (args) => sp.putObject(args)),
   );
   server.registerTool(
     'rollikey_s3_delete_objects',
@@ -190,7 +205,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       inputSchema: s3DeleteRequestSchema.and(z.object({ runId })),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    mutate((args) => sp.deleteObjects(args)),
+    mutate('s3.delete', (args) => sp.deleteObjects(args)),
   );
   server.registerTool(
     'rollikey_s3_set_bucket_acl',
@@ -200,7 +215,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       inputSchema: s3AclRequestSchema.extend({ runId }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    mutate((args) => sp.setBucketAcl(args)),
+    mutate('s3.acl', (args) => sp.setBucketAcl(args)),
   );
 
   // ---- GitHub ----
@@ -212,7 +227,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       inputSchema: githubUpdateRequestSchema.and(z.object({ runId })),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    mutate((args) => sp.updateIssues(args)),
+    mutate('github.issue_update', (args) => sp.updateIssues(args)),
   );
   server.registerTool(
     'rollikey_github_update_pulls',
@@ -222,7 +237,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       inputSchema: githubUpdateRequestSchema.and(z.object({ runId })),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    mutate((args) => sp.updatePulls(args)),
+    mutate('github.pr_update', (args) => sp.updatePulls(args)),
   );
   server.registerTool(
     'rollikey_github_delete_branches',
@@ -232,7 +247,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       inputSchema: githubDeleteBranchesSchema.and(z.object({ runId })),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    mutate((args) => sp.deleteBranches(args)),
+    mutate('github.branch_delete', (args) => sp.deleteBranches(args)),
   );
 
   // ---- Slack ----
@@ -244,7 +259,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       inputSchema: slackPostSchema.extend({ runId }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    mutate((args) => sp.slackPost(args)),
+    mutate('slack.post', (args) => sp.slackPost(args)),
   );
   server.registerTool(
     'rollikey_slack_archive_channel',
@@ -254,7 +269,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       inputSchema: slackArchiveSchema.extend({ runId }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
-    mutate((args) => sp.slackArchive(args)),
+    mutate('slack.archive', (args) => sp.slackArchive(args)),
   );
 
   if (!guards.hideOperatorTools) server.registerTool(
@@ -266,13 +281,15 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       inputSchema: z.object({
         runId,
         onDrift: z.enum(['halt', 'overwrite']).optional().describe('What to do when live state changed after the agent: "halt" (default) or "overwrite".'),
+        skipStepIds: z.array(z.string().regex(/^\d{1,19}$/)).max(500).optional()
+          .describe('Operator only: snapshot ids of acknowledged revert_failed steps to skip so LIFO can continue past them.'),
       }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     (args) =>
       guard(async () => {
-        const { runId: id, onDrift } = withRun(args);
-        const report = await sp.revert(id, onDrift ? { onDrift } : {});
+        const { runId: id, onDrift, skipStepIds } = withRun(args);
+        const report = await sp.revert(id, { ...(onDrift ? { onDrift } : {}), ...(skipStepIds?.length ? { skipStepIds } : {}) });
         return { status: report.complete ? 'reverted' : 'partial', ...report };
       }),
   );

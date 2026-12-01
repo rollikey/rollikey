@@ -134,7 +134,7 @@ async function api(path, opts = {}) {
 let toastTimer;
 function toast(msg) { const t = $('#toast'); t.textContent = msg; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidden = true, 4500); }
 const serverNow = () => Date.now() + state.skew;
-const statusBadge = (s) => ({ active:'b-warn', failed:'b-bad', reverted:'b-info', blocked:'b-bad', completed:'b-ok', applied:'b-ok', held:'b-warn', released:'b-ok', cancelled:'b-mute', pending:'b-warn', revert_failed:'b-bad', releasing:'b-warn' }[s] || 'b-mute');
+const statusBadge = (s) => ({ active:'b-warn', failed:'b-bad', reverting:'b-warn', reverted:'b-info', blocked:'b-bad', completed:'b-ok', applied:'b-ok', held:'b-warn', released:'b-ok', cancelled:'b-mute', pending:'b-warn', revert_failed:'b-bad', releasing:'b-warn' }[s] || 'b-mute');
 const ago = (iso) => { const s = Math.max(0, (serverNow() - new Date(iso)) / 1000); return s < 90 ? Math.round(s) + 's ago' : s < 5400 ? Math.round(s/60) + 'm ago' : new Date(iso).toLocaleString(); };
 
 // ---------- health ----------

@@ -16,7 +16,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const publicDir = existsSync(resolve(here, 'public')) ? resolve(here, 'public') : resolve(here, '../../src/dashboard/public');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-type RunStatus = 'active' | 'failed' | 'reverted' | 'blocked' | 'completed';
+type RunStatus = 'active' | 'failed' | 'reverting' | 'reverted' | 'blocked' | 'completed';
 
 class HttpError extends Error {
   constructor(readonly status: number, message: string, readonly code = 'error') {
@@ -121,8 +121,10 @@ export function createDashboard({ sp, port, host = '127.0.0.1' }: DashboardOptio
   };
 
   // ---- derived views ---------------------------------------------------------------------------
-  function deriveStatus(c: { applied: number; blocked: number; reverted: number; failed: number; pending: number; held: number }, crashedUnreverted: boolean): RunStatus {
+  function deriveStatus(c: { applied: number; blocked: number; reverted: number; failed: number; pending: number; held: number; reverting: number }, crashedUnreverted: boolean): RunStatus {
     if (c.failed > 0) return 'failed';
+    // A revert has claimed at least one step and not finished it yet.
+    if (c.reverting > 0) return 'reverting';
     if (crashedUnreverted) return 'failed';
     if (c.held > 0) return 'active';
     if (c.reverted > 0 && c.applied === 0 && c.pending === 0) return 'reverted';
@@ -141,6 +143,7 @@ export function createDashboard({ sp, port, host = '127.0.0.1' }: DashboardOptio
                count(*) FILTER (WHERE status = 'reverted')::int AS reverted,
                count(*) FILTER (WHERE status IN ('failed', 'revert_failed'))::int AS failed,
                count(*) FILTER (WHERE status = 'pending')::int AS pending,
+               count(*) FILTER (WHERE status = 'reverting')::int AS reverting,
                min(created_at) AS started_at,
                max(GREATEST(created_at, reverted_at)) AS last_at
           FROM rollikey_snapshots GROUP BY run_id),
@@ -159,6 +162,7 @@ export function createDashboard({ sp, port, host = '127.0.0.1' }: DashboardOptio
       SELECT COALESCE(s.run_id, a.run_id) AS run_id,
              COALESCE(s.steps, 0) AS steps, COALESCE(s.applied, 0) AS applied, COALESCE(s.blocked, 0) AS blocked,
              COALESCE(s.reverted, 0) AS reverted, COALESCE(s.failed, 0) AS failed, COALESCE(s.pending, 0) AS pending,
+             COALESCE(s.reverting, 0) AS reverting,
              COALESCE(a.emails, 0) AS emails, COALESCE(a.held, 0) AS held,
              COALESCE(a.released, 0) AS released, COALESCE(a.cancelled, 0) AS cancelled,
              LEAST(s.started_at, a.started_at) AS started_at,
@@ -174,7 +178,7 @@ export function createDashboard({ sp, port, host = '127.0.0.1' }: DashboardOptio
     });
   }
 
-  const kindOf = (a: string) => (a.startsWith('stripe') ? 'stripe' : a.startsWith('s3.') ? 's3' : a.startsWith('github.') ? 'github' : a.startsWith('slack.') ? 'slack' : 'postgres');
+  const kindOf = (a: string) => (a.startsWith('stripe') ? 'stripe' : a.startsWith('s3.') ? 's3' : a.startsWith('github.') ? 'github' : a.startsWith('slack.') ? 'slack' : a.startsWith('email.') ? 'email' : 'postgres');
   const queueView = (q?: SlackQueueRow) => q ? { id: q.id, status: q.status, reason: q.reason, releaseAt: q.release_at, releasedAt: q.released_at, cancelledAt: q.cancelled_at } : null;
   const gateOf = (s: SnapshotRow) => (s.status === 'blocked' ? 'blocked' : 'approved');
 
@@ -229,6 +233,7 @@ export function createDashboard({ sp, port, host = '127.0.0.1' }: DashboardOptio
       reverted: snaps.filter((s) => s.status === 'reverted').length,
       failed: snaps.filter((s) => s.status === 'failed' || s.status === 'revert_failed').length,
       pending: snaps.filter((s) => s.status === 'pending').length,
+      reverting: snaps.filter((s) => s.status === 'reverting').length,
       held: emails.filter((e) => e.status === 'held').length + slackQueue.filter((q) => q.status === 'held').length,
     };
     const crashedUnreverted = Boolean(drill?.crashed) && counts.reverted === 0 && counts.applied > 0;
@@ -399,7 +404,13 @@ export function createDashboard({ sp, port, host = '127.0.0.1' }: DashboardOptio
       if (body.onDrift !== undefined && body.onDrift !== 'halt' && body.onDrift !== 'overwrite') {
         throw new HttpError(400, 'onDrift must be "halt" or "overwrite"', 'invalid_on_drift');
       }
-      const report = await sp.revert(runId, body.onDrift ? { onDrift: body.onDrift } : {});
+      if (body.skipStepIds !== undefined && (!Array.isArray(body.skipStepIds) || body.skipStepIds.some((id: unknown) => typeof id !== 'string'))) {
+        throw new HttpError(400, 'skipStepIds must be an array of snapshot ids', 'invalid_skip_step_ids');
+      }
+      const report = await sp.revert(runId, {
+        ...(body.onDrift ? { onDrift: body.onDrift } : {}),
+        ...(body.skipStepIds ? { skipStepIds: body.skipStepIds as string[] } : {}),
+      });
       return json(res, 200, report);
     }
     if (method === 'POST' && (m = /^\/api\/runs\/([^/]+)\/replay$/.exec(path))) {

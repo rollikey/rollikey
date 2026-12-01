@@ -108,16 +108,16 @@ export class Airlock {
   }
 
   /** Cancel every still-held email of a run. Already-released mail cannot be recalled and is reported. */
-  async cancelRun(runId: string): Promise<{ cancelled: string[]; alreadySent: string[]; inFlight: string[] }> {
-    const { pool, redis } = this.deps;
-    const { rows } = await pool.query<{ id: string }>(
+  async cancelRun(runId: string, db: pg.Pool | pg.PoolClient = this.deps.pool): Promise<{ cancelled: string[]; alreadySent: string[]; inFlight: string[] }> {
+    const { redis } = this.deps;
+    const { rows } = await db.query<{ id: string }>(
       `UPDATE rollikey_airlock_queue SET status = 'cancelled', cancelled_at = now()
         WHERE run_id = $1 AND status = 'held' RETURNING id`,
       [runId],
     );
     const cancelled = rows.map((r) => r.id);
     await delHolds(redis, cancelled.map(holdKey), this.deps.log);
-    const { rows: sent } = await pool.query<{ id: string; status: string }>(
+    const { rows: sent } = await db.query<{ id: string; status: string }>(
       `SELECT id, status FROM rollikey_airlock_queue WHERE run_id = $1 AND status IN ('releasing', 'released') ORDER BY created_at`,
       [runId],
     );
@@ -127,9 +127,11 @@ export class Airlock {
   /** One worker pass: release every due message whose Redis hold has expired. */
   async releaseDue(limit = 25): Promise<number> {
     const { pool, redis } = this.deps;
+    // Fenced rows are filtered inside the LIMIT, so they can never starve unrelated runs.
     const { rows: due } = await pool.query<{ id: string }>(
       `SELECT id FROM rollikey_airlock_queue
-        WHERE status = 'held' AND release_at <= now() ORDER BY release_at LIMIT $1`,
+        WHERE status = 'held' AND release_at <= now() AND ${notFencedSql('rollikey_airlock_queue')}
+        ORDER BY release_at LIMIT $1`,
       [limit],
     );
     let released = 0;
@@ -187,9 +189,12 @@ export class Airlock {
       const message = (err as Error).message;
       if (isDefinitiveSmtpFailure(err)) {
         const giveUp = msg.attempts >= MAX_ATTEMPTS;
+        // A run fenced while we were sending never goes back to 'held': the message is cancelled.
         await pool.query(
           `UPDATE rollikey_airlock_queue
-              SET status = $2, error = $3, release_at = now() + make_interval(secs => $4), releasing_at = NULL
+              SET status = CASE WHEN ${notFencedSql('rollikey_airlock_queue')} THEN $2 ELSE 'cancelled' END,
+                  cancelled_at = CASE WHEN ${notFencedSql('rollikey_airlock_queue')} THEN cancelled_at ELSE now() END,
+                  error = $3, release_at = now() + make_interval(secs => $4), releasing_at = NULL
             WHERE id = $1 AND status = 'releasing'`,
           [msg.id, giveUp ? 'failed' : 'held', message, 10 * msg.attempts],
         ).catch((e) => this.deps.log?.(`airlock: could not record send failure for ${msg.id}: ${(e as Error).message}`));

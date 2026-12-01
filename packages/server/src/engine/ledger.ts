@@ -4,7 +4,9 @@ export type ActionType =
   | 'pg.update' | 'pg.delete' | 'stripe.refund' | 'stripe.authorize_hold'
   | 's3.put' | 's3.delete' | 's3.acl'
   | 'github.issue_update' | 'github.pr_update' | 'github.branch_delete'
-  | 'slack.post' | 'slack.archive';
+  | 'slack.post' | 'slack.archive'
+  /** Only ever 'blocked': an airlock email refused by a per-run cap. */
+  | 'email.send';
 export type SnapshotStatus = 'pending' | 'applied' | 'blocked' | 'failed' | 'reverting' | 'reverted' | 'revert_failed';
 
 /** What revert() does when the live state no longer matches what the agent left behind. */
@@ -53,12 +55,30 @@ export function runLockKey(runId: string): string {
 /**
  * Serialises every mutation (and revert) within one run, so per-run `seq` is
  * gap-free and LIFO order is exactly the order the calls were applied in.
- * Refuses runs that have been fenced by revert(). Must be called inside a transaction.
+ * Refuses runs that have been fenced by revert(): checked before waiting on the lock (a fenced
+ * run fails fast instead of queueing behind a long revert) and again once the lock is held.
+ * Must be called inside a transaction.
  */
 export async function lockRunXact(client: pg.PoolClient, runId: string): Promise<void> {
-  await client.query(`SET LOCAL lock_timeout = '5s'`);
-  await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [runLockKey(runId)]);
   await assertNotFenced(client, runId);
+  await client.query(`SET LOCAL lock_timeout = '5s'`);
+  try {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [runLockKey(runId)]);
+  } catch (err) {
+    throw asRunBusy(err, runId);
+  }
+  await assertNotFenced(client, runId);
+}
+
+/** Postgres lock_not_available (lock_timeout expired). */
+export const LOCK_NOT_AVAILABLE = '55P03';
+
+/** Map a lock_timeout expiry to RollikeyError('run_busy'); any other error passes through unchanged. */
+export function asRunBusy(err: unknown, runId: string): unknown {
+  if ((err as { code?: unknown })?.code === LOCK_NOT_AVAILABLE) {
+    return new RollikeyError('run_busy', `Run "${runId}" is busy (another revert or mutation holds its lock); retry shortly`);
+  }
+  return err;
 }
 
 export async function assertNotFenced(client: pg.PoolClient | pg.Pool, runId: string): Promise<void> {
@@ -145,34 +165,57 @@ export async function recordAction(pool: pg.Pool, s: Omit<NewSnapshot, 'seq'>): 
   }
 }
 
-export const LATE_SIDE_EFFECT = 'side effect landed after revert; manual review required';
+export const LATE_SIDE_EFFECT = 'side effect landed after revert started; re-run revert()';
+
+/** Rows whose late side effect still needs compensating (evaluated against the pre-update row). */
+const LATE_FLIP_SQL = `(status IN ('pending', 'reverting', 'revert_failed')
+  OR (status = 'reverted' AND (compensation IS NULL OR compensation->>'type' = 'noop')))`;
 
 /**
- * pending -> applied, compare-and-set. If a revert already claimed or reverted the row,
- * the side effect landed after the revert: the row becomes 'revert_failed' (never flipped
- * back to 'applied') and a 'late_side_effect' error is thrown so the caller does not
- * report success.
+ * pending -> applied, compare-and-set, and only while the run is not fenced.
+ *
+ * When the CAS misses (the run was fenced, or a revert already claimed / reverted the row) the
+ * side effect landed after the revert started:
+ *   - the provider receipt is ALWAYS persisted (after_state), so a later revert() can undo it;
+ *   - the row becomes 'revert_failed' unless it is already 'reverted' by a real compensation
+ *     (a noop / missing compensation means the revert never undid this side effect);
+ *   - 'late_side_effect' is always thrown, so the caller never reports 'applied' in a fenced run.
+ * A duplicate completion of an already-'applied' row is a no-op.
  */
 export async function completeAction(pool: pg.Pool, id: string, afterState: unknown): Promise<void> {
-  const after = JSON.stringify(afterState);
+  const after = afterState === undefined ? null : JSON.stringify(afterState);
   const res = await pool.query(
-    `UPDATE rollikey_snapshots SET status = 'applied', after_state = $2, error = NULL WHERE id = $1 AND status = 'pending'`,
+    `UPDATE rollikey_snapshots SET status = 'applied', after_state = $2, error = NULL
+      WHERE id = $1 AND status = 'pending'
+        AND NOT EXISTS (SELECT 1 FROM rollikey_runs r WHERE r.run_id = rollikey_snapshots.run_id)`,
     [id, after],
   );
-  if (res.rowCount) return;
-  const late = await pool.query(
-    `UPDATE rollikey_snapshots SET status = 'revert_failed', error = $3, after_state = $2
-      WHERE id = $1 AND status IN ('reverting', 'reverted')`,
+  if (res.rowCount === 1) return;
+  const { rows } = await pool.query<{ status: SnapshotStatus }>(
+    `UPDATE rollikey_snapshots
+        SET after_state = COALESCE($2::jsonb, after_state),
+            status = CASE WHEN ${LATE_FLIP_SQL} THEN 'revert_failed' ELSE status END,
+            error = CASE WHEN ${LATE_FLIP_SQL} THEN $3 ELSE error END
+      WHERE id = $1 AND status IN ('pending', 'reverting', 'revert_failed', 'reverted')
+      RETURNING status`,
     [id, after, LATE_SIDE_EFFECT],
   );
-  if (late.rowCount) throw new RollikeyError('late_side_effect', `Snapshot ${id}: ${LATE_SIDE_EFFECT}`);
+  if (rows.length === 0) return; // duplicate completion of an applied row (or a blocked / failed row)
+  throw new RollikeyError('late_side_effect', `Snapshot ${id}: ${LATE_SIDE_EFFECT}`);
 }
 
-/** Leave the row 'pending' (outcome unknown / partial) so revert() still reconciles it. */
+/**
+ * Record an error (and any provider receipt) on a row whose outcome is not final: 'pending' rows
+ * stay pending so revert() reconciles them; 'revert_failed' rows keep a late-side-effect marker.
+ * 'reverted' / 'applied' rows are never touched.
+ */
 export async function noteActionError(pool: pg.Pool, id: string, message: string, afterState?: unknown): Promise<void> {
   await pool.query(
-    `UPDATE rollikey_snapshots SET error = $2, after_state = COALESCE($3::jsonb, after_state) WHERE id = $1 AND status = 'pending'`,
-    [id, message, afterState === undefined ? null : JSON.stringify(afterState)],
+    `UPDATE rollikey_snapshots
+        SET error = CASE WHEN status = 'revert_failed' AND error = $4 THEN error ELSE $2 END,
+            after_state = COALESCE($3::jsonb, after_state)
+      WHERE id = $1 AND status IN ('pending', 'revert_failed')`,
+    [id, message, afterState === undefined ? null : JSON.stringify(afterState), LATE_SIDE_EFFECT],
   );
 }
 

@@ -122,7 +122,7 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
   if (snaps.length === 0) throw new RollikeyError('run_not_found', `No ledger entries for run "${runId}"`);
 
   const catalog = new TableCatalog(pool, config.protectedTablePrefixes);
-  const pgSnaps = snaps.filter((s) => s.action_type.startsWith('pg.') && s.status !== 'blocked' && Array.isArray(s.before_state));
+  const pgSnaps = snaps.filter((s) => s.action_type.startsWith('pg.') && s.status !== 'blocked' && s.status !== 'failed' && Array.isArray(s.before_state));
   const idsByTable = new Map<string, unknown[]>();
   for (const s of pgSnaps) {
     const ids = idsByTable.get(s.target) ?? [];
@@ -175,6 +175,10 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
     // ---- forward replay (seq order) ----
     for (const s of snaps) {
       const base = { seq: s.seq, actionType: s.action_type, target: s.target };
+      if (s.status === 'failed') {
+        forward.push({ ...base, outcome: 'skipped_no_state', note: `This call was definitively rejected in the live run (${s.error ?? 'failed'}); nothing took effect, nothing to replay.` });
+        continue;
+      }
       if (s.status === 'blocked') {
         forward.push({ ...base, outcome: 'skipped_blocked', note: `Gate blocked this in the live run: ${s.block_reason ?? 'blast radius exceeded'}. Nothing executed, nothing to replay.` });
         continue;
@@ -248,7 +252,7 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
     const appliedInShadow = new Set(forward.filter((f) => f.outcome === 'simulated').map((f) => f.seq));
     for (const s of [...snaps].reverse()) {
       const base = { seq: s.seq, actionType: s.action_type, target: s.target };
-      if (s.status === 'blocked') continue;
+      if (s.status === 'blocked' || s.status === 'failed') continue;
       if (!appliedInShadow.has(s.seq)) {
         revert.push({ ...base, outcome: 'skipped_no_state', note: 'Forward step did not take effect in the shadow; nothing to invert.' });
         continue;
@@ -273,9 +277,11 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
       if (!Array.isArray(s.before_state)) continue;
       const t = temp.get(s.target)!;
       const cols = [...colsOf.get(s.target)!];
+      // Same rule as the live revert: an update inverse restores only the columns the agent set.
+      const touched = s.action_type === 'pg.update' ? Object.keys(((s.request ?? {}) as { set?: Row }).set ?? {}) : null;
       for (const row of s.before_state as Row[]) {
         const rowCols = Object.keys(row).filter((c) => cols.includes(c));
-        const nonId = rowCols.filter((c) => c !== 'id');
+        const nonId = rowCols.filter((c) => c !== 'id' && (!touched || touched.includes(c)));
         const exists = (await client.query(`SELECT 1 FROM ${t} WHERE id = $1`, [row.id])).rowCount;
         if (!exists) {
           await client.query(`INSERT INTO ${t} SELECT * FROM jsonb_populate_record(NULL::${t}, $1::jsonb)`, [JSON.stringify(row)]);

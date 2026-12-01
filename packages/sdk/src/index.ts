@@ -10,7 +10,9 @@ export type ActionType =
   | 'pg.update' | 'pg.delete' | 'stripe.refund' | 'stripe.authorize_hold'
   | 's3.put' | 's3.delete' | 's3.acl'
   | 'github.issue_update' | 'github.pr_update' | 'github.branch_delete'
-  | 'slack.post' | 'slack.archive';
+  | 'slack.post' | 'slack.archive'
+  /** Only ever 'blocked': an email refused by a per-run cap. */
+  | 'email.send';
 
 /** The five core connectors Rollikey wraps. */
 export const CONNECTORS = ['postgres', 'stripe', 's3', 'github', 'slack'] as const;
@@ -56,7 +58,11 @@ export interface HeldEmail {
 }
 /** What revert does when a target changed after the agent touched it. Default 'halt'. */
 export type OnDrift = 'halt' | 'overwrite';
-export interface RevertOptions { onDrift?: OnDrift }
+export interface RevertOptions {
+  onDrift?: OnDrift;
+  /** Operator only: snapshot ids of acknowledged revert_failed steps to skip so LIFO can continue. */
+  skipStepIds?: string[];
+}
 
 export interface RevertReport {
   status: 'reverted' | 'partial';
@@ -72,13 +78,17 @@ export interface RevertReport {
     snapshotId: string;
     actionType: ActionType;
     target: string;
-    status: 'reverted' | 'revert_failed';
+    status: 'reverted' | 'revert_failed' | 'skipped';
     compensation?: Record<string, unknown>;
     error?: string;
     code?: string;
     drifted?: unknown[];
   }[];
   remaining: number[];
+  /** Snapshot ids skipped via skipStepIds (still revert_failed: their side effect was not undone). */
+  skipped?: string[];
+  /** Side effects that cannot be recalled, e.g. a Slack post already sent via incoming webhook. */
+  unrecallable?: { seq: number; snapshotId: string; actionType: ActionType; target: string; compensation: Record<string, unknown> }[];
 }
 export interface RevertSlackReport {
   cancelled: string[];
@@ -124,6 +134,8 @@ export interface CaptureResult {
   runId: string;
   captured: { paymentIntentId: string; amountCents: number; feeCents: number }[];
   skipped: string[];
+  /** Per-hold failures; the other holds of the run are still captured. */
+  failed: { snapshotId: string; paymentIntentId?: string; error: string }[];
   totalFeeCents: number;
 }
 export interface EmailInput {
@@ -200,7 +212,7 @@ export class RollikeyClient {
   ) {}
 
   static async connect(transport: Transport, opts: RollikeyClientOptions = {}): Promise<RollikeyClient> {
-    const client = new Client({ name: 'rollikey-sdk', version: '0.1.1' });
+    const client = new Client({ name: 'rollikey-sdk', version: '0.1.2' });
     await client.connect(transport);
     return new RollikeyClient(client, { throwOnBlocked: opts.throwOnBlocked ?? true });
   }
@@ -223,9 +235,8 @@ export class RollikeyClient {
   async tools(): Promise<RollikeyTool[]> {
     const { tools } = await this.client.listTools();
     return tools.map((t) => {
-      const schema = JSON.parse(JSON.stringify(t.inputSchema ?? { type: 'object', properties: {} })) as { properties?: Record<string, unknown>; required?: string[] };
-      delete schema.properties?.runId;
-      if (schema.required) schema.required = schema.required.filter((r) => r !== 'runId');
+      const schema = JSON.parse(JSON.stringify(t.inputSchema ?? { type: 'object', properties: {} })) as JsonSchema;
+      stripRunId(schema);
       return { name: t.name, description: t.description ?? '', inputSchema: schema as Record<string, unknown> };
     });
   }
@@ -243,6 +254,35 @@ export class RollikeyClient {
       throw new RollikeyToolError(String(sc.code ?? 'tool_error'), String(sc.message ?? 'Rollikey tool failed'));
     }
     return sc as T;
+  }
+}
+
+type JsonSchema = {
+  properties?: Record<string, unknown>;
+  required?: string[];
+  allOf?: JsonSchema[];
+  anyOf?: JsonSchema[];
+  oneOf?: JsonSchema[];
+  [k: string]: unknown;
+};
+
+/**
+ * Remove `runId` everywhere it can be declared: top-level properties and every allOf / anyOf /
+ * oneOf branch (intersection schemas put it in its own allOf member). A branch left with nothing
+ * but runId is dropped, so it can never reject the remaining arguments.
+ */
+function stripRunId(schema: JsonSchema): void {
+  if (schema.properties && 'runId' in schema.properties) delete schema.properties.runId;
+  if (schema.required) schema.required = schema.required.filter((r) => r !== 'runId');
+  for (const key of ['allOf', 'anyOf', 'oneOf'] as const) {
+    const branches = schema[key];
+    if (!Array.isArray(branches)) continue;
+    for (const b of branches) stripRunId(b);
+    const kept = branches.filter((b) => !(b.properties && Object.keys(b.properties).length === 0 && !b.allOf && !b.anyOf && !b.oneOf));
+    if (key === 'allOf') {
+      if (kept.length === 0) delete schema.allOf;
+      else schema.allOf = kept;
+    }
   }
 }
 
@@ -362,7 +402,10 @@ export class RollikeyRun {
 
   /** Undo the run (LIFO). Default onDrift 'halt' stops for review on drift; { onDrift: 'overwrite' } restores anyway. */
   revert(opts: RevertOptions = {}) {
-    return this.call<RevertReport>('rollikey_revert', opts.onDrift ? { onDrift: opts.onDrift } : {});
+    return this.call<RevertReport>('rollikey_revert', {
+      ...(opts.onDrift ? { onDrift: opts.onDrift } : {}),
+      ...(opts.skipStepIds?.length ? { skipStepIds: opts.skipStepIds } : {}),
+    });
   }
 
   inspect() {

@@ -22,7 +22,7 @@ export function assertTestStripeKey(key: string): void {
 }
 
 export function createInfra(): Infra {
-  const pool = new pg.Pool({ connectionString: config.databaseUrl, max: 10 });
+  const pool = new pg.Pool({ connectionString: config.databaseUrl, max: 20, connectionTimeoutMillis: 10_000 });
   const redis = new Redis(config.redisUrl, { maxRetriesPerRequest: 3, lazyConnect: false });
   const mailer = nodemailer.createTransport({
     host: config.smtp.host,

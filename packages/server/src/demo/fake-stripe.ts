@@ -106,7 +106,16 @@ export class FakeStripe {
     },
     retrieve: async (rid: string) => this.must(this.refundMap, rid),
     cancel: async (rid: string) => { throw this.err(`Refund ${rid} cannot be cancelled`); },
-    list: async (p: Obj) => ({ data: [...this.refundMap.values()].filter((r) => r.charge === p.charge) }),
+    /** Strongly consistent list: newest first, charge / payment_intent filters, starting_after pagination. */
+    list: async (p: Obj = {}, _opts?: Obj) => {
+      this.note('refunds.list', p, _opts);
+      let all = [...this.refundMap.values()].reverse()
+        .filter((r) => !p.charge || r.charge === p.charge)
+        .filter((r) => !p.payment_intent || r.payment_intent === p.payment_intent);
+      if (p.starting_after) all = all.slice(all.findIndex((r) => r.id === p.starting_after) + 1);
+      const limit = p.limit ?? 10;
+      return { object: 'list', data: all.slice(0, limit), has_more: all.length > limit };
+    },
   };
 
   balance = { retrieve: async () => ({ available: [] }) };

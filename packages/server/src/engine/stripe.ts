@@ -32,6 +32,8 @@ export function isDefinitiveStripeRejection(err: unknown): boolean {
 
 /** A 'pending' snapshot younger than this may still have its Stripe call in flight. */
 const IN_FLIGHT_WINDOW_MS = 15 * 60_000;
+/** Refund pages (100 each) searched before failing closed. */
+const REFUND_PAGE_LIMIT = 50;
 const isYoung = (snap: SnapshotRow) => Date.now() - new Date(snap.created_at).getTime() < IN_FLIGHT_WINDOW_MS;
 
 export const refundRequestSchema = z
@@ -347,6 +349,26 @@ export class StripeProxy {
     throw new RollikeyError('lookup_too_large', 'Too many PaymentIntents to reconcile safely; manual review required');
   }
 
+  /**
+   * Strongly consistent lookup of a refund by metadata, paginating with starting_after. Fails
+   * closed (lookup_too_large) past the safety page limit instead of concluding "not found".
+   */
+  private async findRefund(
+    params: Stripe.RefundListParams,
+    match: (r: Stripe.Refund) => boolean,
+    opts: Stripe.RequestOptions = {},
+  ): Promise<Stripe.Refund | null> {
+    let startingAfter: string | undefined;
+    for (let page = 0; page < REFUND_PAGE_LIMIT; page++) {
+      const res = await this.stripe.refunds.list({ ...params, limit: 100, ...(startingAfter ? { starting_after: startingAfter } : {}) }, opts);
+      const hit = res.data.find(match);
+      if (hit) return hit;
+      if (!res.has_more || res.data.length === 0) return null;
+      startingAfter = res.data[res.data.length - 1]!.id;
+    }
+    throw new RollikeyError('lookup_too_large', `Too many refunds to reconcile safely (more than ${REFUND_PAGE_LIMIT * 100}); manual review required`);
+  }
+
   /** Inverse of authorizeHold: cancel an uncaptured hold; if already captured, refund it (and the app fee). */
   private async compensateHold(snap: SnapshotRow): Promise<Record<string, unknown>> {
     const stripe = this.stripe;
@@ -378,12 +400,32 @@ export class StripeProxy {
     }
   }
 
+  /**
+   * Refund a hold that was captured. An earlier attempt (any age, even past Stripe's 24h
+   * idempotency window) is reconciled via metadata.rollikey_reverses_hold, never refunded twice.
+   * Only a refund that has actually succeeded lets the snapshot become 'reverted'.
+   */
   private async refundCapturedHold(snap: SnapshotRow, pi: Stripe.PaymentIntent, st: HoldState, opts: Stripe.RequestOptions): Promise<Record<string, unknown>> {
-    const refund = await this.stripe.refunds.create(
-      { payment_intent: pi.id, ...(st.stripeAccount ? { refund_application_fee: true } : {}), metadata: { rollikey_run_id: snap.run_id, rollikey_snapshot_id: snap.id } },
+    let refund = await this.findRefund({ payment_intent: pi.id }, (r) => r.metadata?.rollikey_reverses_hold === snap.id, opts);
+    const reconciled = Boolean(refund);
+    refund ??= await this.stripe.refunds.create(
+      {
+        payment_intent: pi.id,
+        ...(st.stripeAccount ? { refund_application_fee: true } : {}),
+        metadata: { rollikey_run_id: snap.run_id, rollikey_snapshot_id: snap.id, rollikey_reverses_hold: snap.id },
+      },
       { idempotencyKey: `rollikey-revert-${snap.id}`, ...opts },
     );
-    return { type: 'captured_hold_refunded', paymentIntentId: pi.id, refundId: refund.id, amountCents: refund.amount };
+    if (refund.status === 'pending' || refund.status === 'requires_action') {
+      throw new RollikeyError('in_flight', `Refund ${refund.id} of captured hold ${pi.id} is still ${refund.status}; retry the revert once it settles`);
+    }
+    if (refund.status !== 'succeeded') {
+      throw new RollikeyError('refund_unresolved', `Refund ${refund.id} of captured hold ${pi.id} is ${refund.status}; manual review required`);
+    }
+    return {
+      type: 'captured_hold_refunded', paymentIntentId: pi.id, refundId: refund.id, amountCents: refund.amount,
+      ...(reconciled ? { note: 'Reconciled an earlier refund of this hold' } : {}),
+    };
   }
 
   /**
@@ -401,9 +443,9 @@ export class StripeProxy {
     let refund = (snap.after_state as Stripe.Refund | null) ?? null;
 
     if (!refund?.id) {
-      // 'pending' snapshot: find out whether the refund actually happened (list is strongly consistent).
-      const list = await stripe.refunds.list({ charge: before.charge.id, limit: 100 });
-      refund = list.data.find((r) => r.metadata?.rollikey_snapshot_id === snap.id) ?? null;
+      // 'pending' snapshot: find out whether the refund actually happened (list is strongly
+      // consistent). Every page is searched: a charge with >100 refunds never yields a false noop.
+      refund = await this.findRefund({ charge: before.charge.id }, (r) => r.metadata?.rollikey_snapshot_id === snap.id);
       if (!refund) {
         if (isYoung(snap)) throw new RollikeyError('in_flight', `Refund for snapshot ${snap.id} is not visible at Stripe yet; retry the revert shortly`);
         return { type: 'noop', note: 'Refund was never created at Stripe' };

@@ -4,7 +4,9 @@ import { createDashboard } from './server.js';
 const port = Number(process.env.DASHBOARD_PORT ?? process.env.PORT ?? 3000);
 const sp = createRollikey({ log: (m) => console.log(`[rollikey] ${m}`) });
 // The dashboard owns an airlock worker so held mail is delivered on schedule.
-await sp.init(); // MinIO buckets + offline GitHub sandbox
+// MinIO buckets + offline GitHub sandbox. Not fatal: a Postgres-only deployment without S3 still
+// serves the dashboard and revert(); connectors set themselves up lazily on first use.
+await sp.init().catch((err) => console.log(`[rollikey] connector setup deferred: ${(err as Error).message}`));
 const worker = sp.config.airlock.runWorker ? sp.startAirlockWorker() : null;
 const { server, drills } = createDashboard({ sp, port, host: process.env.DASHBOARD_HOST ?? '127.0.0.1' });
 

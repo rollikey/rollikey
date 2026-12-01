@@ -54,12 +54,26 @@ export function createRollikey(opts: RollikeyOptions = {}) {
     pool: infra.pool, redis: infra.redis, botToken: cfg.slack.botToken, webhookUrl: cfg.slack.webhookUrl,
     externalPrefixes: cfg.slack.externalChannelPrefixes, holdSeconds: cfg.airlock.holdSeconds, maxBulkItems: cfg.gate.maxBulkItems, log,
   });
+  /**
+   * Memoised async setup that is retried after a failure (a rejected promise is never cached),
+   * so a transient outage at startup cannot wedge every later call.
+   */
+  const once = (fn: () => Promise<void>) => {
+    let p: Promise<void> | null = null;
+    return () => (p ??= fn().catch((err) => { p = null; throw err; }));
+  };
+  /** S3 buckets are only created when an S3 action (or an s3.* restore) actually runs. */
+  const ensureS3 = once(() => s3.ensureBuckets());
+  /** The offline GitHub sandbox is only started when no GITHUB_TOKEN is set. */
+  const ensureGitHub = once(async () => { if (!live) await ensureGitHubSandbox(infra.pool, cfg.github.sandboxPort); });
   let ready: Promise<void> | null = null;
-  /** Idempotent: create MinIO buckets and start the offline GitHub sandbox (if no GITHUB_TOKEN). */
-  const init = () => (ready ??= (async () => {
-    await s3.ensureBuckets();
-    if (!live) await ensureGitHubSandbox(infra.pool, cfg.github.sandboxPort);
-  })());
+  /** Idempotent eager setup (buckets + GitHub sandbox). Retried after a failure. */
+  const init = () => (ready ??= Promise.all([ensureS3(), ensureGitHub()]).then(() => {}, (err) => { ready = null; throw err; }));
+  /** Lazy per-connector setup used by revert(): a Postgres-only deployment never touches S3. */
+  const prepare = async (actionType: string) => {
+    if (actionType.startsWith('s3.')) await ensureS3();
+    else if (actionType.startsWith('github.')) await ensureGitHub();
+  };
 
   return {
     config: cfg,
@@ -67,12 +81,12 @@ export function createRollikey(opts: RollikeyOptions = {}) {
     s3,
     github,
     slack,
-    putObject: async (req: S3PutRequest) => (await init(), s3.putObject(req)),
-    deleteObjects: async (req: S3DeleteRequest) => (await init(), s3.deleteObjects(req)),
-    setBucketAcl: async (req: S3AclRequest) => (await init(), s3.setBucketAcl(req)),
-    updateIssues: async (req: GitHubUpdateRequest) => (await init(), github.updateItems('issue', req)),
-    updatePulls: async (req: GitHubUpdateRequest) => (await init(), github.updateItems('pull', req)),
-    deleteBranches: async (req: GitHubDeleteBranchesRequest) => (await init(), github.deleteBranches(req)),
+    putObject: async (req: S3PutRequest) => (await ensureS3(), s3.putObject(req)),
+    deleteObjects: async (req: S3DeleteRequest) => (await ensureS3(), s3.deleteObjects(req)),
+    setBucketAcl: async (req: S3AclRequest) => (await ensureS3(), s3.setBucketAcl(req)),
+    updateIssues: async (req: GitHubUpdateRequest) => (await ensureGitHub(), github.updateItems('issue', req)),
+    updatePulls: async (req: GitHubUpdateRequest) => (await ensureGitHub(), github.updateItems('pull', req)),
+    deleteBranches: async (req: GitHubDeleteBranchesRequest) => (await ensureGitHub(), github.deleteBranches(req)),
     slackPost: (req: SlackPostRequest) => slack.post(req),
     slackArchive: (req: SlackArchiveRequest) => slack.archiveChannel(req),
     infra,
@@ -82,7 +96,7 @@ export function createRollikey(opts: RollikeyOptions = {}) {
     authorizeHold: (req: AuthorizeHoldRequest) => stripe.authorizeHold(req),
     captureHolds: (runId: string) => stripe.captureHolds({ runId }),
     sendEmail: (req: EmailRequest) => airlock.enqueue(req),
-    revert: async (runId: string, opts: RevertOptions = {}) => (await init(), revertRun({ pool: infra.pool, airlock, postgres, stripe, s3, github, slack }, runId, opts)),
+    revert: (runId: string, opts: RevertOptions = {}) => revertRun({ pool: infra.pool, airlock, postgres, stripe, s3, github, slack, prepare }, runId, opts),
     async getRun(runId: string) {
       const { rows } = await infra.pool.query<SnapshotRow>(
         'SELECT * FROM rollikey_snapshots WHERE run_id = $1 ORDER BY seq',

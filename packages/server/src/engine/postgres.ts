@@ -2,6 +2,7 @@ import type pg from 'pg';
 import { z } from 'zod';
 import { evaluateGate, type GateLimits } from './gate.js';
 import {
+  asRunBusy,
   assertRunId,
   insertSnapshot,
   lockRunXact,
@@ -73,6 +74,8 @@ export const quoteIdent = (name: string) => `"${name.replace(/"/g, '""')}"`;
 
 export class TableCatalog {
   private cache = new Map<string, Set<string>>();
+  private generatedCache = new Map<string, Set<string>>();
+  private readOnlyCache = new Map<string, Set<string>>();
 
   constructor(
     private readonly pool: pg.Pool,
@@ -104,21 +107,69 @@ export class TableCatalog {
     if (pk.length !== 1 || pk[0]!.attname !== 'id') {
       throw new RollikeyError('no_primary_key', `Table "${table}" needs a single-column PRIMARY KEY named "id" to be snapshot-restorable`);
     }
+    // Generated columns (GENERATED ALWAYS AS ... STORED) can never be written, and
+    // GENERATED ALWAYS AS IDENTITY columns can never be UPDATEd.
+    const { rows: ro } = await this.pool.query<{ attname: string; generated: boolean }>(
+      `SELECT attname, attgenerated <> '' AS generated FROM pg_attribute
+        WHERE attrelid = to_regclass(format('public.%I', $1::text)) AND attnum > 0 AND NOT attisdropped
+          AND (attgenerated <> '' OR attidentity = 'a')`,
+      [table],
+    );
+    this.generatedCache.set(table, new Set(ro.filter((r) => r.generated).map((r) => r.attname)));
+    this.readOnlyCache.set(table, new Set(ro.map((r) => r.attname)));
     this.cache.set(table, cols);
     return cols;
   }
 
-  /** Foreign keys on other tables whose ON DELETE would silently change rows we never snapshot. */
-  async cascadingReferences(table: string): Promise<{ constraint: string; child: string; action: string }[]> {
-    const { rows } = await this.pool.query<{ constraint: string; child: string; action: string }>(
-      `SELECT conname AS constraint, conrelid::regclass::text AS child,
-              CASE confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' ELSE 'SET DEFAULT' END AS action
-         FROM pg_constraint
-        WHERE contype = 'f' AND confrelid = to_regclass(format('public.%I', $1::text)) AND confdeltype IN ('c', 'n', 'd')
-        ORDER BY conname`,
+  /** Columns that may appear in an INSERT column list (everything except generated columns). */
+  async insertable(table: string): Promise<Set<string>> {
+    const cols = await this.columns(table);
+    const generated = this.generatedCache.get(table) ?? new Set<string>();
+    return new Set([...cols].filter((c) => !generated.has(c)));
+  }
+
+  /** Columns that may appear in an UPDATE SET list (no generated, no GENERATED ALWAYS identity). */
+  async updatable(table: string): Promise<Set<string>> {
+    const cols = await this.columns(table);
+    const ro = this.readOnlyCache.get(table) ?? new Set<string>();
+    return new Set([...cols].filter((c) => !ro.has(c)));
+  }
+
+  /** The table's OID, resolved on the caller's connection (inside its transaction). */
+  static async oid(client: pg.PoolClient, table: string): Promise<number> {
+    const { rows } = await client.query<{ oid: number | null }>(
+      `SELECT to_regclass(format('public.%I', $1::text))::oid::int8 AS oid`,
       [table],
     );
-    return rows;
+    const oid = rows[0]?.oid;
+    if (oid === null || oid === undefined) throw new RollikeyError('unknown_table', `Unknown table "${table}"`);
+    return Number(oid);
+  }
+
+  /**
+   * Foreign keys on other tables, bound to this exact table OID, whose ON DELETE (pg.delete) or
+   * ON UPDATE (pg.update of a referenced column) would silently change rows we never snapshot.
+   */
+  static async cascadingReferences(
+    client: pg.PoolClient,
+    oid: number,
+    kind: 'pg.delete' | 'pg.update',
+    setColumns: readonly string[] = [],
+  ): Promise<{ constraint: string; child: string; action: string; on: 'DELETE' | 'UPDATE'; columns: string[] }[]> {
+    const typeCol = kind === 'pg.delete' ? 'confdeltype' : 'confupdtype';
+    const { rows } = await client.query<{ constraint: string; child: string; action: string; columns: string[] }>(
+      `SELECT c.conname AS constraint, c.conrelid::regclass::text AS child,
+              CASE c.${typeCol} WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' ELSE 'SET DEFAULT' END AS action,
+              ARRAY(SELECT a.attname::text FROM pg_attribute a WHERE a.attrelid = c.confrelid AND a.attnum = ANY(c.confkey)) AS columns
+         FROM pg_constraint c
+        WHERE c.contype = 'f' AND c.confrelid = $1::oid AND c.${typeCol} IN ('c', 'n', 'd')
+        ORDER BY c.conname`,
+      [oid],
+    );
+    const on = kind === 'pg.delete' ? 'DELETE' as const : 'UPDATE' as const;
+    return rows
+      .filter((r) => kind === 'pg.delete' || r.columns.some((c) => setColumns.includes(c)))
+      .map((r) => ({ ...r, on }));
   }
 }
 
@@ -224,21 +275,28 @@ export class PostgresProxy {
     if (set) {
       const keys = Object.keys(set);
       if (keys.length === 0) throw new RollikeyError('empty_set', 'update needs at least one column in "set"');
+      const updatable = await catalog.updatable(req.table);
       for (const k of keys) {
         assertColumn(cols, k, req.table);
         if (k === 'id') throw new RollikeyError('immutable_column', 'Updating "id" is not allowed');
+        if (!updatable.has(k)) throw new RollikeyError('generated_column', `Column "${k}" of "${req.table}" is generated and cannot be updated`);
       }
     }
 
     const params: unknown[] = [];
     const whereSql = buildWhere(req.where, cols, req.table, params);
-    const cascades = kind === 'pg.delete' ? await catalog.cascadingReferences(req.table) : [];
 
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
       await lockRunXact(client, req.runId);
+      // Row locks below must not queue forever behind another writer.
+      await client.query(`SET LOCAL lock_timeout = '5s'`);
       const seq = await nextSeq(client, req.runId);
+      // Resolve the table inside the transaction, so the cascade check is bound to the exact
+      // relation we mutate (not one dropped / re-created since the catalog was cached).
+      const oid = await TableCatalog.oid(client, req.table);
+      const cascades = await TableCatalog.cascadingReferences(client, oid, kind, set ? Object.keys(set) : []);
 
       // Lock at most maxRows+1 matching rows: enough to decide the gate without
       // loading a whole table, and the locked set is exactly what we mutate.
@@ -272,8 +330,9 @@ export class PostgresProxy {
       }
       let decision = evaluateGate({ rowsAffected: rowsMatched, amountCents }, limits);
       if (cascades.length > 0) {
-        const reason = `Cascade gate: deleting from "${req.table}" would also change rows that are never snapshotted (${cascades
-          .map((c) => `${c.child} ON DELETE ${c.action} via ${c.constraint}`).join('; ')})`;
+        const verb = kind === 'pg.delete' ? 'deleting from' : 'updating referenced columns of';
+        const reason = `Cascade gate: ${verb} "${req.table}" would also change rows that are never snapshotted (${cascades
+          .map((c) => `${c.child} ON ${c.on} ${c.action} via ${c.constraint}`).join('; ')})`;
         decision = { allowed: false, reason: decision.allowed ? reason : `${decision.reason}; ${reason}` };
       }
 
@@ -338,7 +397,7 @@ export class PostgresProxy {
       };
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
-      throw err;
+      throw asRunBusy(err, req.runId);
     } finally {
       client.release();
     }
@@ -367,8 +426,11 @@ export class PostgresProxy {
 
   async restore(client: pg.PoolClient, snap: SnapshotRow, opts: RestoreOptions = { onDrift: 'halt' }): Promise<Record<string, unknown>> {
     const tableName = snap.target;
-    const cols = await this.deps.catalog.columns(tableName);
+    const insertable = await this.deps.catalog.insertable(tableName);
+    const updatable = await this.deps.catalog.updatable(tableName);
     const table = quoteIdent(tableName);
+    await client.query(`SET LOCAL lock_timeout = '5s'`);
+    await TableCatalog.oid(client, tableName); // the table must still exist, resolved in this transaction
     const before = (snap.before_state ?? []) as Row[];
     const afterRows = (snap.after_state ?? []) as Row[];
     const afterById = new Map(afterRows.map((r) => [String(r.id), r]));
@@ -386,7 +448,7 @@ export class PostgresProxy {
     // Only the columns the agent actually set are compared and restored on update, so
     // trigger-maintained columns (updated_at, ...) neither false-halt nor get clobbered.
     const touched = isUpdate
-      ? Object.keys(((snap.request ?? {}) as { set?: Record<string, unknown> }).set ?? {}).filter((c) => c !== 'id' && cols.has(c))
+      ? Object.keys(((snap.request ?? {}) as { set?: Record<string, unknown> }).set ?? {}).filter((c) => c !== 'id' && updatable.has(c))
       : [];
 
     // Pass 1: lock every row and detect drift. Nothing is written yet.
@@ -417,11 +479,12 @@ export class PostgresProxy {
     // Pass 2: write the Before State back.
     const restoredIds: unknown[] = [];
     for (const { row, present } of plan) {
-      const rowCols = Object.keys(row).filter((c) => cols.has(c));
-      const restoreCols = isUpdate ? touched : rowCols.filter((c) => c !== 'id');
+      // Generated columns are recomputed by Postgres; identity keys are written back verbatim.
+      const rowCols = Object.keys(row).filter((c) => insertable.has(c));
+      const restoreCols = isUpdate ? touched : Object.keys(row).filter((c) => c !== 'id' && updatable.has(c));
       if (!present) {
         await client.query(
-          `INSERT INTO ${table} (${rowCols.map(quoteIdent).join(', ')})
+          `INSERT INTO ${table} (${rowCols.map(quoteIdent).join(', ')}) OVERRIDING SYSTEM VALUE
            SELECT ${rowCols.map((c) => `r.${quoteIdent(c)}`).join(', ')}
              FROM jsonb_populate_record(NULL::${table}, $1::jsonb) AS r`,
           [JSON.stringify(row)],
