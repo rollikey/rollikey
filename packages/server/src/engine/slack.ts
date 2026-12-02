@@ -77,7 +77,41 @@ export interface SlackDeps {
   log?: (m: string) => void;
 }
 
-const BROADCAST = /<!(channel|here|everyone)(\|[^>]*)?>|(^|\s)@(channel|here|everyone)\b/i;
+const PLAIN_BROADCAST = /(?:^|[^\w])@(?:channel|here|everyone)\b/i;
+
+function hasBroadcastMention(text: string): boolean {
+  if (PLAIN_BROADCAST.test(text)) return true;
+  let pos = 0;
+  while ((pos = text.indexOf('<!', pos)) !== -1) {
+    let j = pos + 2;
+    while (j < text.length) {
+      const c = text.charCodeAt(j);
+      const ok =
+        (c >= 48 && c <= 57) ||
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        c === 94 ||
+        c === 95 ||
+        c === 45;
+      if (!ok) break;
+      j++;
+    }
+    const delim = j < text.length ? text.charCodeAt(j) : -1;
+    if (delim === 62 || delim === 124) {
+      const head = text.slice(pos + 2, j).toLowerCase();
+      if (
+        head === 'here' ||
+        head === 'channel' ||
+        head === 'everyone' ||
+        (head.startsWith('subteam^') && head.length > 8)
+      ) {
+        return delim === 62 || text.indexOf('>', j + 1) !== -1;
+      }
+    }
+    pos = j;
+  }
+  return false;
+}
 export const slackHoldKey = (id: string) => `rollikey:slack:hold:${id}`;
 const MAX_ATTEMPTS = 5;
 
@@ -92,7 +126,7 @@ export class SlackProxy {
   /** Why (if at all) a post needs the staging airlock. */
   classify(channel: string, text: string): string[] {
     const reasons: string[] = [];
-    if (BROADCAST.test(text)) reasons.push('broadcast mention (@channel / @here / @everyone)');
+    if (hasBroadcastMention(text)) reasons.push('broadcast mention (@channel / @here / @everyone)');
     if (this.deps.externalPrefixes.some((p) => this.norm(channel).startsWith(p))) reasons.push(`external/shared channel "${this.norm(channel)}"`);
     if (this.backend === 'webhook') reasons.push('incoming webhook (message cannot be recalled once posted)');
     return reasons;
