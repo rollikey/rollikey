@@ -2,7 +2,7 @@ https://github.com/user-attachments/assets/1003f497-8a23-4f76-a6ea-5471f8c4b649
 
 # <img src="assets/rollikey-logo.svg" alt="Rollikey" width="40" height="40" align="absmiddle">&nbsp;Rollikey
 
-[![npm: @rollikey/sdk](https://img.shields.io/npm/v/@rollikey/sdk?label=%40rollikey%2Fsdk)](https://www.npmjs.com/package/@rollikey/sdk) [![npm: @rollikey/mcp](https://img.shields.io/npm/v/@rollikey/mcp?label=%40rollikey%2Fmcp)](https://www.npmjs.com/package/@rollikey/mcp) [![Hosted Pilot](https://img.shields.io/static/v1?label=hosted%20pilot&message=apply%20%E2%86%92&color=10B981)](https://tally.so/r/J1l5dY) [![Glama MCP Score](https://glama.ai/mcp/servers/rollikey/rollikey/badges/score.svg)](https://glama.ai/mcp/servers/rollikey/rollikey)
+[![npm: @rollikey/sdk](https://img.shields.io/npm/v/@rollikey/sdk?label=%40rollikey%2Fsdk)](https://www.npmjs.com/package/@rollikey/sdk) [![npm: @rollikey/mcp](https://img.shields.io/npm/v/@rollikey/mcp?label=%40rollikey%2Fmcp)](https://www.npmjs.com/package/@rollikey/mcp) [![Hosted Pilot](https://img.shields.io/static/v1?label=hosted%20pilot&message=apply%20%E2%86%92&color=10B981)](https://tally.so/r/J1l5dY) [![Glama MCP Score](https://glama.ai/mcp/servers/rollikey/rollikey/badges/score.svg)](https://glama.ai/mcp/servers/rollikey/rollikey) [![CI](https://github.com/rollikey/rollikey/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rollikey/rollikey/actions/workflows/ci.yml) [![CodeQL](https://github.com/rollikey/rollikey/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/rollikey/rollikey/actions/workflows/codeql.yml)
 
 Deterministic rollback and blast-radius proxy for AI agents across PostgreSQL, Stripe, AWS S3, GitHub, and Slack/Email:
 
