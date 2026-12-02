@@ -30,15 +30,96 @@ jobs:
         run: |
           npm ci
           npm run build
-      - name: Seed database and run 136 integration tests
+      - name: Wait for backing services, seed database, and run 136 integration tests
         run: |
           set -a
           . ./.env
           set +a
-          ok=0
-          for i in $(seq 1 20); do
-            if npm run db:seed; then ok=1; break; fi
-            sleep 2
-          done
-          [ "$ok" = "1" ]
+          node << 'READY_EOF'
+          const net = require("node:net");
+          const path = require("node:path");
+          const { createRequire } = require("node:module");
+          const srvRequire = createRequire(path.resolve("packages/server/package.json"));
+          const { Client } = srvRequire("pg");
+          const { S3Client, ListBucketsCommand } = srvRequire("@aws-sdk/client-s3");
+
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+          const checkTcpBanner = (host, port, send, expectPrefix) =>
+            new Promise((resolve, reject) => {
+              const sock = net.createConnection({ host, port: Number(port) });
+              let buf = "";
+              let done = false;
+              sock.setTimeout(3000);
+              sock.on("connect", () => {
+                if (send) sock.write(send);
+              });
+              sock.on("data", (chunk) => {
+                buf += chunk.toString("utf8");
+                if (!done && buf.startsWith(expectPrefix)) {
+                  done = true;
+                  sock.destroy();
+                  resolve();
+                }
+              });
+              sock.once("timeout", () => {
+                if (!done) { done = true; sock.destroy(); reject(new Error("Timeout on " + host + ":" + port)); }
+              });
+              sock.once("error", (err) => {
+                if (!done) { done = true; sock.destroy(); reject(err); }
+              });
+              sock.once("close", () => {
+                if (!done) { done = true; reject(new Error("Closed before banner on " + host + ":" + port)); }
+              });
+            });
+
+          (async () => {
+            const redisUrl = new URL(process.env.REDIS_URL || "redis://127.0.0.1:6379");
+            const s3Endpoint = process.env.S3_ENDPOINT || "http://127.0.0.1:9000";
+            const smtpHost = process.env.SMTP_HOST || "127.0.0.1";
+            const smtpPort = Number(process.env.SMTP_PORT || 1025);
+
+            for (let attempt = 1; attempt <= 40; attempt++) {
+              try {
+                const pg = new Client({ connectionString: process.env.DATABASE_URL });
+                await pg.connect();
+                await pg.query("SELECT 1");
+                await pg.end();
+
+                await checkTcpBanner(redisUrl.hostname, redisUrl.port || 6379, "*1\r\n$4\r\nPING\r\n", "+PONG");
+                await checkTcpBanner(smtpHost, smtpPort, "", "220");
+
+                const health = await fetch(new URL("/minio/health/live", s3Endpoint));
+                if (!health.ok) throw new Error("MinIO health HTTP " + health.status);
+
+                const s3 = new S3Client({
+                  endpoint: s3Endpoint,
+                  region: process.env.S3_REGION || "us-east-1",
+                  credentials: {
+                    accessKeyId: process.env.S3_ACCESS_KEY || "rollikey",
+                    secretAccessKey: process.env.S3_SECRET_KEY || "rollikey123"
+                  },
+                  forcePathStyle: true,
+                  maxAttempts: 1
+                });
+                try {
+                  for (let k = 0; k < 3; k++) {
+                    await s3.send(new ListBucketsCommand({}));
+                  }
+                } finally {
+                  s3.destroy();
+                }
+
+                console.log("All 4 backing services verified ready on attempt " + attempt + ".");
+                return;
+              } catch (err) {
+                console.log("Waiting for backing services (" + attempt + "/40): " + err.message);
+                await sleep(1500);
+              }
+            }
+            console.error("Backing services did not become ready in time.");
+            process.exit(1);
+          })();
+          READY_EOF
+          npm run db:seed
           npm test
