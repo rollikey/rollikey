@@ -74,12 +74,13 @@ jobs:
             });
 
           (async () => {
-            const redisUrl = new URL(process.env.REDIS_URL || "redis://127.0.0.1:6379");
-            const s3Endpoint = process.env.S3_ENDPOINT || "http://127.0.0.1:9000";
-            const smtpHost = process.env.SMTP_HOST || "127.0.0.1";
+            const redisUrl = new URL(process.env.REDIS_URL || "redis://localhost:6379");
+            const s3Endpoint = process.env.S3_ENDPOINT || "http://localhost:9000";
+            const smtpHost = process.env.SMTP_HOST || "localhost";
             const smtpPort = Number(process.env.SMTP_PORT || 1025);
+            let consecutiveOk = 0;
 
-            for (let attempt = 1; attempt <= 40; attempt++) {
+            for (let attempt = 1; attempt <= 45; attempt++) {
               try {
                 const pg = new Client({ connectionString: process.env.DATABASE_URL });
                 await pg.connect();
@@ -89,6 +90,9 @@ jobs:
                 await checkTcpBanner(redisUrl.hostname, redisUrl.port || 6379, "*1\r\n$4\r\nPING\r\n", "+PONG");
                 await checkTcpBanner(smtpHost, smtpPort, "", "220");
 
+                const mp = await fetch("http://" + smtpHost + ":8025/api/v1/info");
+                if (!mp.ok) throw new Error("Mailpit HTTP " + mp.status);
+
                 const health = await fetch(new URL("/minio/health/live", s3Endpoint));
                 if (!health.ok) throw new Error("MinIO health HTTP " + health.status);
 
@@ -96,24 +100,27 @@ jobs:
                   endpoint: s3Endpoint,
                   region: process.env.S3_REGION || "us-east-1",
                   credentials: {
-                    accessKeyId: process.env.S3_ACCESS_KEY || "rollikey",
-                    secretAccessKey: process.env.S3_SECRET_KEY || "rollikey123"
+                    accessKeyId: process.env.S3_ACCESS_KEY_ID || "rollikey_minio",
+                    secretAccessKey: process.env.S3_SECRET_ACCESS_KEY || "rollikey_minio_password"
                   },
                   forcePathStyle: true,
                   maxAttempts: 1
                 });
                 try {
-                  for (let k = 0; k < 3; k++) {
-                    await s3.send(new ListBucketsCommand({}));
-                  }
+                  await s3.send(new ListBucketsCommand({}));
                 } finally {
                   s3.destroy();
                 }
 
-                console.log("All 4 backing services verified ready on attempt " + attempt + ".");
-                return;
+                consecutiveOk++;
+                if (consecutiveOk >= 2) {
+                  console.log("All 4 backing services verified stable across 2 consecutive passes (attempt " + attempt + ").");
+                  return;
+                }
+                await sleep(2000);
               } catch (err) {
-                console.log("Waiting for backing services (" + attempt + "/40): " + err.message);
+                consecutiveOk = 0;
+                console.log("Waiting for backing services (" + attempt + "/45): " + err.message);
                 await sleep(1500);
               }
             }
