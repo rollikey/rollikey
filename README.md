@@ -91,7 +91,7 @@ or send `Authorization: Bearer …`.
 
 Skip self-hosting Postgres, Redis, and the airlock worker. We deploy, secure, and manage a dedicated Rollikey instance wired to your stack—complete with private auth, custom blast-radius limits, connector allow-lists, and airlock hold windows.
 
-> **Design-Partner Pilots ($500–$1,000/mo):** Turnkey hosted airlock and custom guardrails for startup teams shipping agents in production. [**Apply for a Hosted Pilot →**](https://tally.so/r/J1l5dY)
+> **Design-Partner Pilots ($1,000/mo):** Turnkey hosted airlock and custom guardrails for startup teams shipping agents in production. [**Apply for a Hosted Pilot →**](https://tally.so/r/J1l5dY)
 
 ### Self-Hosting on Railway (Internal Use)
 
