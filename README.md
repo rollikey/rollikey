@@ -1,4 +1,4 @@
-https://github.com/user-attachments/assets/1003f497-8a23-4f76-a6ea-5471f8c4b649
+https://github.com/user-attachments/assets/3d8975e0-4434-4765-a0aa-33b51f716271
 
 # <img src="assets/rollikey-logo.svg" alt="Rollikey" width="40" height="40" align="absmiddle">&nbsp;Rollikey
 
@@ -9,8 +9,6 @@ Deterministic rollback and blast-radius proxy for AI agents across PostgreSQL, S
 - **Pre-flight snapshots & blast-radius gates.** Intercepts DB, Stripe, S3, and GitHub writes—saving Before-State snapshots and blocking >10-item mutations, >$1,000 charges/refunds, public S3 ACLs, or protected branches.
 - **60-second staging airlock.** Holds outbound emails and high-blast-radius Slack posts in Redis before releasing to SMTP or Slack.
 - **Deterministic LIFO `revert(runId)`.** Cancels held messages and reverses applied actions in reverse order across all five connectors.
-
-https://github.com/user-attachments/assets/1003f497-8a23-4f76-a6ea-5471f8c4b649
 
 ## 3-line quickstart
 
