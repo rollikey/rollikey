@@ -1,5 +1,3 @@
-https://github.com/user-attachments/assets/3d8975e0-4434-4765-a0aa-33b51f716271
-
 # <img src="assets/rollikey-logo.svg" alt="Rollikey" width="40" height="40" align="absmiddle">&nbsp;Rollikey
 
 <a href="https://tally.so/r/J1l5dY"><img src="https://img.shields.io/static/v1?label=hosted%20pilot&message=apply%20%E2%86%92&color=10B981" alt="Hosted Pilot" height="20"></a> <a href="https://www.npmjs.com/package/@rollikey/sdk"><img src="https://img.shields.io/npm/v/@rollikey/sdk?label=%40rollikey%2Fsdk" alt="npm: @rollikey/sdk" height="20"></a> <a href="https://www.npmjs.com/package/@rollikey/mcp"><img src="https://img.shields.io/npm/v/@rollikey/mcp?label=%40rollikey%2Fmcp" alt="npm: @rollikey/mcp" height="20"></a> <a href="https://github.com/rollikey/rollikey/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/rollikey/rollikey/ci.yml?branch=main&label=CI&color=10B981" alt="CI" height="20"></a> <a href="https://github.com/rollikey/rollikey/actions/workflows/codeql.yml"><img src="https://img.shields.io/github/actions/workflow/status/rollikey/rollikey/codeql.yml?branch=main&label=CodeQL&color=10B981" alt="CodeQL" height="20"></a> <a href="https://glama.ai/mcp/servers/rollikey/rollikey"><img src="https://glama.ai/mcp/servers/rollikey/rollikey/badges/score.svg" alt="Glama MCP Score" height="20"></a>
@@ -9,6 +7,8 @@ Deterministic rollback and blast-radius proxy for AI agents across PostgreSQL, S
 - **Pre-flight snapshots & blast-radius gates.** Intercepts DB, Stripe, S3, and GitHub writes—saving Before-State snapshots and blocking >10-item mutations, >$1,000 charges/refunds, public S3 ACLs, or protected branches.
 - **60-second staging airlock.** Holds outbound emails and high-blast-radius Slack posts in Redis before releasing to SMTP or Slack.
 - **Deterministic LIFO `revert(runId)`.** Cancels held messages and reverses applied actions in reverse order across all five connectors.
+
+https://github.com/user-attachments/assets/3d8975e0-4434-4765-a0aa-33b51f716271
 
 ## 3-line quickstart
 
