@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/rollikey-demo.gif" alt="Rollikey split-screen crash and rollback demo" width="100%"></p>
+
 
 # <img src="assets/rollikey-logo.svg" alt="Rollikey" width="40" height="40" align="absmiddle">&nbsp;Rollikey
 
