@@ -370,9 +370,9 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
   const blocked = 'nothing executes and the result is isError: true with status "blocked" and a reason (the refusal is still recorded in the run ledger)';
   const gateNote = `Pre-flight blast-radius gate: if one call would affect more than ${maxRows} rows or move more than ${maxDollars}, ${blocked}. Configured per-run dollar / item caps block the same way.`;
   const bulkNote = (what: string) => `Pre-flight bulk gate: if one call names more than ${bulk} ${what}, ${blocked}. Configured per-run item caps block the same way.`;
-  const capNote = 'Configured per-run item caps return isError: true with status "blocked".';
   const errNote = 'Failures return isError: true with status "error" and a code; "run_fenced" means rollikey_revert already fenced this run (start a new runId), "run_busy" means another call holds the run lock (retry shortly).';
   const whereNote = `Multi-key where conditions combine with AND, and where: {} matches the whole table, so it trips the gate on any table with more than ${maxRows} rows.`;
+  const failCodes = 'Other failures return isError: true with status "error" and a code: "run_fenced" means the run was reverted (start a new runId), "run_busy" means the run lock is held (retry shortly).';
 
   server.registerTool(
     'rollikey_db_update',
@@ -429,7 +429,9 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     'rollikey_stripe_authorize_hold',
     {
       title: 'Authorize a Stripe payment hold (manual capture, revertable)',
-      description: `Reserve funds on a card with an uncaptured manual-capture payment intent; nothing is charged yet. Use rollikey_stripe_authorize_hold at the start of a multi-step run; use rollikey_stripe_capture_holds instead to charge the run's holds once it succeeded, and rollikey_stripe_refund to return money that was already captured. amountCents and currency size the hold, customerId and paymentMethodId pick the card (with paymentMethodId the intent is confirmed so the funds are actually held), and Rollikey derives the Stripe idempotency key from the ledger row, so no key is passed. rollikey_revert cancels a still-held authorization (or refunds it if it was captured). Non-custodial: Rollikey never holds the funds. ${gateNote} Status "pending" means the Stripe outcome is unknown and rollikey_revert will reconcile it. ${errNote}`,
+      description: `Reserve funds on a card with a manual-capture Stripe payment intent, without charging it; Rollikey never custodies the funds. Use it at the start of a run; use rollikey_stripe_capture_holds to charge the run's holds once the run is verified, and rollikey_stripe_refund for money already captured.\n\n` +
+        `With paymentMethodId the intent is confirmed at once: the issuer authorizes amountCents and holdStatus is "requires_capture". Without it the intent stays unconfirmed, no funds are reserved, and capture later skips it, as it skips an authorization the issuer let expire. rollikey_revert cancels any uncaptured hold, confirmed or not, and refunds one already captured. The Stripe idempotency key and the intent's metadata come from the ledger row, so no key is passed and every call creates a new hold; description is free text stored on the intent.\n\n` +
+        `More than ${maxDollars} in one call, or a configured per-run dollar / item cap, returns isError: true with status "blocked" before Stripe is called; the refusal is still recorded in the run ledger. A declined card returns status "error" and holds nothing. Status "pending" means the Stripe outcome is unknown; rollikey_revert finds the intent by its metadata and cancels it. ${failCodes}`,
       inputSchema: documented(authorizeHoldSchema, {
         runId: runIdDoc,
         amountCents: 'Amount to hold in the smallest currency unit.',
@@ -448,7 +450,9 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     'rollikey_stripe_capture_holds',
     {
       title: 'Capture the run\'s verified Stripe holds',
-      description: `Charge every authorization the run still holds; operator tool. Use rollikey_stripe_capture_holds only after the whole run finished and was verified with rollikey_get_run; use rollikey_revert instead to release the holds when the run went wrong, and rollikey_stripe_authorize_hold to create holds. It takes only runId and settles every open hold recorded under that run; there is no per-hold selection. Holds already captured or no longer capturable are listed in skipped, so calling again is safe, and one failing hold does not stop the others. In hosted Connect mode an application fee is taken on capture. ${errNote}`,
+      description: `Charge every hold the run still has authorized; operator tool. Call it only after the whole run was verified with rollikey_get_run; call rollikey_revert instead to release the holds of a run that went wrong (revert also refunds holds already captured). It takes only runId: there is no per-hold selection.\n\n` +
+        `Each applied hold is re-read at Stripe and captured on its own, best effort. Holds already captured, never confirmed, cancelled or expired land in skipped; a hold whose capture fails lands in failed while the others still settle, and that partial result is not flagged isError, so check failed. A hold captured at Stripe whose ledger update failed appears in both captured and failed. Holds still "pending" (unknown outcome) are not captured. In hosted Connect mode an application fee is taken on each capture (feeCents). Calling again is safe: captured holds are skipped and each capture reuses its own idempotency key.\n\n` +
+        `Not subject to the blast-radius gate or per-run caps. A reverted run fails at once with code "run_fenced"; "run_busy" means a revert or another call holds the run lock (retry shortly). Other failures return isError: true with status "error".`,
       inputSchema: documented(captureHoldsSchema, { runId }),
       outputSchema: captureOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
@@ -460,7 +464,9 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     'rollikey_send_email',
     {
       title: 'Send email via the staging airlock',
-      description: `Queue one outbound email in the staging airlock. Every email is held ${hold}s (a Redis hold key plus a queued row) before delivery; rollikey_revert inside that window cancels it, after delivery it cannot be recalled. Use rollikey_send_email for email; use rollikey_slack_post instead for Slack, where only high-blast posts are held. to takes one address or a list, and text, html or both supply the staged body; each call counts as one item toward configured per-run item caps whatever the recipient count. Not subject to the per-call row / dollar gate. ${capNote} rollikey_get_run shows delivery progress. ${errNote}`,
+      description: `Queue one outbound email in the staging airlock, delivered no earlier than ${hold}s later. Use rollikey_slack_post instead for Slack, where only high-blast posts are held. rollikey_revert inside the hold cancels the email; once delivered it cannot be recalled.\n\n` +
+        `The call itself sends nothing, which is why it is not marked destructive: it stores a queue row plus a Redis hold key and returns status "held" with releaseAt. A separate airlock worker sends it once both have expired, as one message to every address in to, and never for a reverted run. Delivery outcomes are not reported back to this call: a definitive SMTP rejection is retried with backoff and marked "failed" after 5 attempts, while an ambiguous one stays "releasing" and is never resent. rollikey_get_run shows status, attempts and error.\n\n` +
+        `Not subject to the per-call row / dollar gate. Each call counts as one item toward configured per-run item caps whatever the recipient count; a cap refusal returns isError: true with status "blocked". from defaults to the server sender. ${failCodes}`,
       inputSchema: documented(emailRequestSchema, {
         runId: runIdDoc,
         to: 'Recipient address, or an array of 1-50 addresses.',
@@ -482,7 +488,9 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     'rollikey_s3_put_object',
     {
       title: 'Put an S3 object (vault-snapshotted)',
-      description: `Create or overwrite one S3 object. Existing bytes, headers and metadata are copied to the recovery vault first, so rollikey_revert restores them exactly (or deletes the object if it was new). Use rollikey_s3_put_object to write content; use rollikey_s3_delete_objects instead to remove objects. ${bucketNote} encoding decides how body is decoded into the stored bytes (base64 for binary) and contentType plus the other header fields are stored with them; the vault snapshot keeps the prior bytes and headers so revert restores them as they were. Not subject to the per-call row / dollar gate. ${capNote} ${errNote}`,
+      description: `Create or overwrite one S3 object. Use rollikey_s3_delete_objects instead to remove objects. ${bucketNote}\n\n` +
+        `If the key exists, its bytes, headers and user metadata are copied server-side into the recovery vault before the write; rollikey_revert copies that version back and verifies it, or deletes the object if the key was new. Each call vaults on its own, so writing one key twice adds two ledger steps that LIFO unwinds to the original. Revert halts with code object_drift if the object changed after the agent's write, unless onDrift is "overwrite"; per-object ACLs are not restored. encoding says how body becomes bytes (base64 for binary), and contentType, the other headers and metadata are stored with them.\n\n` +
+        `If the object changes while it is being vaulted, the call fails with code object_changed and nothing is written. A definitive S3 rejection marks the step failed; a timeout leaves it pending, and rollikey_revert waits on it (code in_flight). Not subject to the per-call row / dollar gate; a configured per-run item cap returns isError: true with status "blocked". ${failCodes}`,
       inputSchema: documented(s3PutRequestSchema, {
         runId,
         bucket: bucketDoc,
@@ -521,11 +529,13 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     'rollikey_s3_set_bucket_acl',
     {
       title: 'Set an S3 bucket ACL (public-exposure gated)',
-      description: `Set a bucket's canned ACL to "private"; its prior grants are read and snapshotted first so rollikey_revert can put them back. Use rollikey_s3_set_bucket_acl to lock an existing bucket's canned ACL to "private"; use rollikey_s3_put_object or rollikey_s3_delete_objects for object-level writes and deletions. The target bucket (the server default when bucket is omitted) must already exist: if S3 cannot read or write it, no grants are applied and the result is isError: true with status "error". A public acl value never reaches an S3 write: ${blocked}. ${errNote}`,
+      description: `Lock a bucket's canned ACL to "private". Use rollikey_s3_put_object or rollikey_s3_delete_objects instead for object-level changes.\n\n` +
+        `acl decides the path. A public value ("public-read", "public-read-write" or "authenticated-read") never reaches an S3 write: the call returns isError: true with status "blocked" and records a blocked entry under runId (bucket is still resolved and its current ACL read for that record). "private" resolves bucket (the server default when omitted; the recovery vault bucket is refused) to an existing bucket, snapshots its full owner and grant list rather than just a canned name, then applies "private"; rollikey_revert writes those exact grants back and verifies them.\n\n` +
+        `If the prior ACL could not be read, the change still applies but revert halts on it with code acl_not_restorable. Revert also halts with code acl_drift if the ACL changed after the agent, unless onDrift is "overwrite". A missing bucket returns isError: true with status "error"; a configured per-run item cap blocks like a public acl. ${failCodes}`,
       inputSchema: documented(s3AclRequestSchema, {
         runId,
-        bucket: bucketDoc,
-        acl: 'Canned ACL. Only "private" is allowed; the public values are always blocked.',
+        bucket: 'Bucket name; it must already exist. Omit to use the server default bucket.',
+        acl: 'Canned ACL. Only "private" is applied; "public-read", "public-read-write" and "authenticated-read" are always blocked and only recorded.',
       }),
       outputSchema: s3Output(),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
@@ -565,7 +575,9 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     'rollikey_github_update_pulls',
     {
       title: 'Edit or close GitHub pull requests (snapshotted, bulk-gated)',
-      description: `Edit or close GitHub pull requests; each PR's prior title, body, state, labels and base are snapshotted so rollikey_revert restores them. Use rollikey_github_update_pulls for pull requests; use rollikey_github_update_issues instead for issues. Does not merge. ${repoNote} The length of numbers is checked against the bulk gate before any API write. ${patchNote} ${bulkNote('pull requests')} ${sandboxNote} ${errNote}`,
+      description: `Edit, close or reopen GitHub pull requests, or move them to another base branch; it never merges. Use rollikey_github_update_issues instead for issues, which have no base. Each PR's title, body, state, labels and base are snapshotted before the first write so rollikey_revert can restore them.\n\n` +
+        `patch applies the same fields to every PR in numbers: state "closed" closes without merging, "open" reopens, and base retargets the PR. ${patchNote} Revert restores only the patched fields and halts with code item_drift if someone changed one of them after the agent, unless onDrift is "overwrite".\n\n` +
+        `Every PR is read before any write, so a gate refusal or an unknown number changes nothing. More than ${bulk} PRs in numbers, or a configured per-run item cap, returns isError: true with status "blocked", still recorded in the run ledger. PRs are then patched one at a time: a GitHub failure mid-batch returns status "error" with the earlier PRs already changed and recorded, and rollikey_revert undoes exactly those. ${sandboxNote} ${failCodes}`,
       inputSchema: documented(githubUpdateRequestSchema, {
         runId,
         ...githubTarget,
@@ -581,7 +593,9 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     'rollikey_github_delete_branches',
     {
       title: 'Delete GitHub branches (head-SHA snapshotted, protected-gated)',
-      description: `Delete GitHub branches; each branch's head commit SHA is saved so rollikey_revert can recreate the ref. Use rollikey_github_delete_branches to remove branches; use rollikey_github_update_pulls instead to close a pull request without deleting its branch. Protected branches (main, master or API-protected) return isError: true with status "blocked". ${repoNote} The length of branches is checked against the bulk gate before any API write. ${bulkNote('branches')} ${sandboxNote} ${errNote}`,
+      description: `Delete GitHub branches; each branch's head commit SHA is saved first so rollikey_revert can recreate the ref at that commit. Use rollikey_github_update_pulls instead to close a pull request but keep its branch.\n\n` +
+        `Every name is validated and read before any delete. A missing branch fails with code branch_not_found, and a single protected branch (main, master or API-protected) blocks the whole call with isError: true and status "blocked", so nothing is deleted. Refs are then deleted one at a time; this removes the ref, not its commits. A GitHub failure mid-batch returns status "error" with the earlier branches already deleted and recorded, and rollikey_revert recreates exactly those. Revert halts with code branch_drift if a branch was re-created at a different commit.\n\n` +
+        `More than ${bulk} branches, or a configured per-run item cap, returns isError: true with status "blocked"; every refusal is still recorded in the run ledger. ${repoNote} ${sandboxNote} ${failCodes}`,
       inputSchema: documented(githubDeleteBranchesSchema, {
         runId,
         ...githubTarget,
@@ -628,7 +642,9 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     {
       title: 'Revert a run',
       description:
-        'Undo a whole run; operator tool. It first fences the run (every later call in it fails with "run_fenced"), cancels its still-held emails and Slack posts, then undoes every applied action in strict last-in-first-out order (restore Postgres rows, compensate Stripe refunds and holds, restore S3 objects from the vault, restore GitHub issues / PRs and recreate branches, delete posted Slack messages). Use rollikey_revert to change state back; use rollikey_get_run instead to only inspect what the run did. With the default onDrift "halt" it stops at the first target changed after the agent touched it; listing that step in skipStepIds leaves it skipped so earlier LIFO steps still unwind, without forcing onDrift "overwrite" across the whole run. Safe to call again: it resumes after a halt or failure, and status "partial" means steps remain. ' + errNote,
+        'Undo a whole run; operator tool. It calls out to every system the run touched. Use rollikey_get_run instead to only inspect what the run did.\n\n' +
+        'It takes the run lock, fences the run (every later call in it fails with "run_fenced"), cancels its still-held emails and Slack posts, then undoes applied steps in strict last-in-first-out order: restore Postgres rows, cancel or compensate Stripe refunds and holds, restore S3 objects and ACLs, restore GitHub issues / PRs and recreate branches, delete posted Slack messages. Blocked and failed calls changed nothing and are skipped. LIFO halts at the first step it cannot undo and leaves every older step untouched: a target changed after the agent (under the default onDrift "halt"), a failed compensation, or an S3 / GitHub call still in flight (code in_flight). skipStepIds skips acknowledged revert_failed steps so older steps still unwind, without forcing onDrift "overwrite" on the whole run.\n\n' +
+        'Safe to call again: it resumes after a halt. Status "partial" lists the seqs still remaining; "reverted" means done. Emails already sent are listed in emails.alreadySent, and side effects that cannot be recalled, such as webhook Slack posts, in unrecallable. Failures return isError: true with status "error" and a code; "run_busy" means another revert or call holds the run lock (retry shortly).',
       inputSchema: z.object({
         runId,
         onDrift: z.enum(['halt', 'overwrite']).optional().describe('When live state changed after the agent: "halt" (default) stops for review; "overwrite" restores anyway.'),
