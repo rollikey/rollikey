@@ -94,34 +94,38 @@ export interface SlackDeps {
 
 const PLAIN_BROADCAST = /(?:^|[^\w])@(?:channel|here|everyone)\b/i;
 
+const GT = 62;
+const PIPE = 124;
+
+function mentionHeadEnd(text: string, from: number): number {
+  let j = from;
+  while (j < text.length) {
+    const c = text.charCodeAt(j);
+    const ok =
+      (c >= 48 && c <= 57) ||
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      c === 94 ||
+      c === 95 ||
+      c === 45;
+    if (!ok) break;
+    j++;
+  }
+  return j;
+}
+
+function isBroadcastHead(head: string): boolean {
+  return head === 'here' || head === 'channel' || head === 'everyone' || (head.startsWith('subteam^') && head.length > 8);
+}
+
 function hasBroadcastMention(text: string): boolean {
   if (PLAIN_BROADCAST.test(text)) return true;
   let pos = 0;
   while ((pos = text.indexOf('<!', pos)) !== -1) {
-    let j = pos + 2;
-    while (j < text.length) {
-      const c = text.charCodeAt(j);
-      const ok =
-        (c >= 48 && c <= 57) ||
-        (c >= 65 && c <= 90) ||
-        (c >= 97 && c <= 122) ||
-        c === 94 ||
-        c === 95 ||
-        c === 45;
-      if (!ok) break;
-      j++;
-    }
+    const j = mentionHeadEnd(text, pos + 2);
     const delim = j < text.length ? text.charCodeAt(j) : -1;
-    if (delim === 62 || delim === 124) {
-      const head = text.slice(pos + 2, j).toLowerCase();
-      if (
-        head === 'here' ||
-        head === 'channel' ||
-        head === 'everyone' ||
-        (head.startsWith('subteam^') && head.length > 8)
-      ) {
-        return delim === 62 || text.indexOf('>', j + 1) !== -1;
-      }
+    if ((delim === GT || delim === PIPE) && isBroadcastHead(text.slice(pos + 2, j).toLowerCase())) {
+      return delim === GT || text.indexOf('>', j + 1) !== -1;
     }
     pos = j;
   }
@@ -131,9 +135,19 @@ function hasBroadcastMention(text: string): boolean {
 export function broadcastMentions(text: string): Set<string> {
   const found = new Set<string>();
   for (const m of text.matchAll(/(?:^|[^\w])@(channel|here|everyone)\b/gi)) found.add(m[1]!.toLowerCase());
-  for (const m of text.matchAll(/<!([A-Za-z0-9^_-]+)(?:\|[^>]*)?>/g)) {
-    const head = m[1]!.toLowerCase();
-    if (head === 'here' || head === 'channel' || head === 'everyone' || (head.startsWith('subteam^') && head.length > 8)) found.add(head);
+  let pos = 0;
+  while ((pos = text.indexOf('<!', pos)) !== -1) {
+    const j = mentionHeadEnd(text, pos + 2);
+    const delim = j < text.length ? text.charCodeAt(j) : -1;
+    if (j === pos + 2 || (delim !== GT && delim !== PIPE)) {
+      pos = j;
+      continue;
+    }
+    const end = delim === GT ? j : text.indexOf('>', j + 1);
+    if (end === -1) break;
+    const head = text.slice(pos + 2, j).toLowerCase();
+    if (isBroadcastHead(head)) found.add(head);
+    pos = end + 1;
   }
   return found;
 }
