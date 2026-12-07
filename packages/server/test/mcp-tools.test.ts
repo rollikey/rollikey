@@ -83,6 +83,66 @@ describe('tool annotations', () => {
   });
 });
 
+type JsonSchema = { description?: string; properties?: Record<string, JsonSchema>; items?: JsonSchema; anyOf?: JsonSchema[]; allOf?: unknown; type?: unknown };
+function undocumented(schema: JsonSchema, path: string, out: string[] = []): string[] {
+  for (const [k, p] of Object.entries(schema.properties ?? {})) {
+    if (!p.description) out.push(`${path}.${k}`);
+    undocumented(p, `${path}.${k}`, out);
+  }
+  if (schema.items) undocumented(schema.items, `${path}[]`, out);
+  for (const v of schema.anyOf ?? []) undocumented(v, path, out);
+  return out;
+}
+
+describe('protocol introspection', () => {
+  it('advertises server instructions covering runId, get_run, capture and revert', () => {
+    const text = client.getInstructions() ?? '';
+    for (const s of ['runId', 'rollikey_get_run', 'rollikey_stripe_capture_holds', 'rollikey_revert', 'LIFO']) assert.ok(text.includes(s), s);
+  });
+
+  it('every tool has a flat, fully described input and output schema', async () => {
+    const { tools } = await client.listTools();
+    for (const t of tools) {
+      assert.equal(t.outputSchema?.type, 'object', `${t.name} outputSchema`);
+      assert.ok(Object.keys(t.outputSchema?.properties ?? {}).length > 0, `${t.name} outputSchema has fields`);
+      assert.equal((t.inputSchema as JsonSchema).allOf, undefined, `${t.name} inputSchema has no allOf`);
+      assert.deepEqual(undocumented(t.inputSchema as JsonSchema, `${t.name}.input`), []);
+      assert.deepEqual(undocumented(t.outputSchema as JsonSchema, `${t.name}.output`), []);
+    }
+  });
+
+  it('lists the two run prompts and renders them with the runId', async () => {
+    const { prompts } = await client.listPrompts();
+    assert.deepEqual(prompts.map((p) => p.name).sort(), ['audit_before_capture', 'recover_drifted_run']);
+    for (const p of prompts) assert.deepEqual(p.arguments?.map((a) => [a.name, a.required]), [['runId', true]]);
+    const audit = await client.getPrompt({ name: 'audit_before_capture', arguments: { runId: 'run_prompt_1' } });
+    const text = (audit.messages[0]!.content as { text: string }).text;
+    assert.ok(text.includes('rollikey_get_run') && text.includes('run_prompt_1') && text.includes('rollikey_stripe_capture_holds'));
+    const recover = await client.getPrompt({ name: 'recover_drifted_run', arguments: { runId: 'run_prompt_1' } });
+    assert.ok((recover.messages[0]!.content as { text: string }).text.includes('skipStepIds'));
+  });
+
+  it('exposes rollikey://runs/{runId} as a read-only JSON resource template', async () => {
+    const { resourceTemplates } = await client.listResourceTemplates();
+    assert.deepEqual(resourceTemplates.map((t) => [t.uriTemplate, t.mimeType]), [['rollikey://runs/{runId}', 'application/json']]);
+    const runId = rid('mcp_res');
+    await call('rollikey_slack_archive_channel', { runId, channel: '#general' });
+    const res = await client.readResource({ uri: `rollikey://runs/${runId}` });
+    const body = JSON.parse((res.contents[0] as { text: string }).text);
+    assert.equal(res.contents[0]!.mimeType, 'application/json');
+    assert.equal(body.runId, runId);
+    assert.equal(body.snapshots.length, 1);
+    assert.equal(body.snapshots[0].status, 'blocked');
+  });
+
+  it('returns structuredContent that mirrors the text content', async () => {
+    const res = await client.callTool({ name: 'rollikey_get_run', arguments: { runId: rid('mcp_empty') } });
+    assert.equal(res.isError, undefined);
+    assert.deepEqual(JSON.parse((res.content as { text: string }[])[0]!.text), res.structuredContent);
+    assert.deepEqual({ ...(res.structuredContent as object), runId: '' }, { runId: '', snapshots: [], emails: [], slack: [] });
+  });
+});
+
 describe('tool calls', () => {
   it('rollikey_db_update + rollikey_get_run + rollikey_revert', async () => {
     const runId = rid('mcp_dbu');
@@ -130,6 +190,27 @@ describe('tool calls', () => {
     assert.equal(r.sc.amountCents, 5_000);
     assert.ok(String(r.sc.refundId).startsWith('re_'));
     assert.equal((await call('rollikey_revert', { runId })).sc.status, 'reverted');
+  });
+
+  it('a refund without amountCents counts its resolved amount toward the per-run dollar cap', async () => {
+    const runId = rid('mcp_refcap');
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createMcpServer(sp, { hideOperatorTools: false, maxRunCents: 6_000, maxRunItems: 0 }).connect(serverSide);
+    const capped = new Client({ name: 'mcp-cap-test', version: '0.1.3' });
+    await capped.connect(clientSide);
+    try {
+      const first = await capped.callTool({ name: 'rollikey_stripe_refund', arguments: { runId, paymentIntentId: fake.seedPayment(5_000).pi.id } });
+      assert.equal((first.structuredContent as Out).status, 'applied');
+      const second = await capped.callTool({ name: 'rollikey_stripe_refund', arguments: { runId, paymentIntentId: fake.seedPayment(5_000).pi.id } });
+      const sc = second.structuredContent as Out;
+      assert.equal(second.isError, true);
+      assert.equal(sc.status, 'blocked');
+      assert.equal(sc.amountCents, 5_000);
+      assert.match(sc.reason, /\$100\.00 \(cap \$60\.00 per run\)/);
+    } finally {
+      await capped.close();
+      assert.equal((await call('rollikey_revert', { runId })).sc.status, 'reverted');
+    }
   });
 
   it('rollikey_stripe_authorize_hold + rollikey_stripe_capture_holds', async () => {
@@ -193,6 +274,22 @@ describe('tool calls', () => {
     const p = await call('rollikey_slack_post', { runId, channel: 'eng', text: 'normal message' });
     assert.equal(p.sc.status, 'applied');
     assert.equal((await call('rollikey_revert', { runId })).sc.status, 'reverted');
+  });
+
+  it('held email and Slack rows validate in rollikey_get_run and are cancelled by revert', async () => {
+    const runId = rid('mcp_held');
+    await call('rollikey_send_email', { runId, to: ['a@example.test', 'b@example.test'], subject: `[${runId}] held`, html: '<p>hi</p>' });
+    const p = await call('rollikey_slack_post', { runId, channel: '#eng', text: '<!here> deploy at 5' });
+    assert.equal(p.sc.status, 'held');
+    assert.ok(p.sc.reasons.length >= 1);
+    const run = await call('rollikey_get_run', { runId });
+    assert.equal(run.sc.emails.length, 1);
+    assert.equal(run.sc.slack.length, 1);
+    assert.equal(run.sc.slack[0].status, 'held');
+    const rev = await call('rollikey_revert', { runId });
+    assert.equal(rev.sc.status, 'reverted');
+    assert.equal(rev.sc.slack.cancelled.length, 1);
+    assert.equal(rev.sc.emails.cancelled.length, 1);
   });
 
   it('rollikey_slack_archive_channel is always blocked', async () => {
