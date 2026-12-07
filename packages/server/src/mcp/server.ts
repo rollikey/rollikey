@@ -306,7 +306,6 @@ function serverInstructions(hold: number, operatorTools: boolean): string {
     : `Settling holds (capture) and reverting (fence the run, cancel messages still held in the ${hold}s airlock, unwind applied steps in strict LIFO order) are operator actions not exposed to this client.`;
   return [
     'Rollikey gates, snapshots and can revert every write an agent makes through its rollikey_* tools: Postgres rows (insert, update, delete), Stripe holds and refunds, S3 objects (put, delete), GitHub issues and pull requests (create, update), Slack messages (post, edit) and email.',
-    'It proxies writes only; read live data through each system\'s own tools.',
     'Use one runId per task and pass it to every mutating call, so the calls are inspected and reverted together.',
     'Inspect a run read-only with rollikey_get_run (or the resource rollikey://runs/{runId}) before settling it; its stepStatus and airlockStatus filters narrow the record.',
     settle,
@@ -397,8 +396,9 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     {
       title: 'Read the audit record of one run',
       description:
-        `Read the audit ledger of one run without changing anything: every recorded call with its request, before / after state and status, plus the run's airlock emails and Slack posts. Use it to verify a run before rollikey_stripe_capture_holds, to see why a call was blocked, or to check what rollikey_revert undid; use rollikey_revert instead to undo the run. It reads Rollikey's own ledger only: Rollikey proxies writes, so read live Postgres, Stripe, S3, GitHub or Slack data through those systems' own tools.\n\n` +
-        'stepStatus keeps only the snapshots in that ledger state, and airlockStatus keeps only the emails and Slack posts in that queue state; each filter narrows its own lists and leaves the others whole, and omitting both returns the entire run: {"runId": "task-42", "stepStatus": "blocked"} lists only the gate refusals of that run. The response is unpaginated and bounded to this one run. An unrecorded runId returns empty arrays, not an error, and a run pinned by the server overrides runId.',
+        'Read the audit ledger of one run without changing anything: every recorded call with its request, before / after state and status, plus the run\'s airlock emails and Slack posts. Use it to verify a run before rollikey_stripe_capture_holds, to see why a call was blocked, or to check what rollikey_revert undid; use rollikey_revert instead to undo the run.\n\n' +
+        'stepStatus filters snapshots only, and airlockStatus filters emails and slack only; each leaves the other lists whole, and omitting both returns the entire run: {"runId": "task-42", "stepStatus": "blocked"} returns only the blocked snapshots, plus every airlock row. A server-pinned run overrides runId.\n\n' +
+        'The response is unpaginated and bounded to this run: snapshots ordered by seq, emails and slack by created_at. A directly delivered Slack post appears only in snapshots; a held one also appears in slack. No top-level fenced flag is returned: a fenced run shows reverted / revert_failed snapshots and cancelled airlock rows. An unknown runId returns empty arrays and writes nothing.',
       inputSchema: z.object({
         runId,
         stepStatus: z.enum(stepStatuses).optional()
@@ -421,7 +421,8 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       title: 'Revert every step of a run (LIFO)',
       description:
         'Undo a whole run: fence it, cancel its emails and Slack posts still held in the airlock, then reverse every applied step in strict last-in-first-out order. Operator tool. Use rollikey_get_run instead to inspect a run without changing it, and rollikey_stripe_capture_holds to settle a run that is correct.\n\n' +
-        'Each step gets its own inverse: rows, refunds, holds, S3 objects, GitHub items and Slack messages go back to their saved state, and created GitHub items are closed. LIFO halts at the first step it cannot undo and leaves older steps untouched: a target changed after the agent, a merged pull request, a failed compensation, or a call still in flight (code in_flight). Calling again resumes: onDrift "overwrite" restores drifted targets anyway, and skipStepIds passes over single acknowledged revert_failed steps. Delivered emails and webhook Slack posts cannot be recalled. Afterwards every call in the run fails with code "run_fenced".',
+        'Rows, refunds, holds, S3 objects, GitHub items and Slack messages return to their saved state; created GitHub items are closed. LIFO halts at the first step it cannot undo (drift after the agent, a merged pull request, a failed compensation, or a call in flight, code in_flight) and leaves older steps untouched. Delivered emails and webhook Slack posts cannot be recalled. Afterwards every call in the run fails with code "run_fenced".\n\n' +
+        'Calling again with the same runId resumes. onDrift covers every remaining step: "halt" (default) stops at each drifted target, "overwrite" restores them all. skipStepIds passes over only the listed, operator-acknowledged revert_failed steps, leaving their side effect in place, so earlier steps unwind under "halt" without a run-wide overwrite.',
       inputSchema: z.object({
         runId,
         onDrift: z.enum(['halt', 'overwrite']).optional().describe('When live state changed after the agent: "halt" (default) stops for review; "overwrite" restores anyway.'),
@@ -483,7 +484,8 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       title: 'Delete Postgres rows (gated + snapshotted)',
       description:
         `Remove rows from one Postgres table, snapshotting each deleted row in full so rollikey_revert can re-insert it. Use rollikey_db_update instead to change values or soft-delete through a status column, and rollikey_db_insert to add rows.\n\n` +
-        `${whereNote} Matching more than ${maxRows} rows, removing more than ${maxDollars} held in the configured money columns, deleting from a table that an ON DELETE CASCADE / SET NULL foreign key references, or a configured per-run dollar / item cap ${blocked('deleted')}. ${tableNote} rollikey_revert re-inserts the saved rows with their original ids, and halts with code row_drift if a row with the same id was created again in the meantime, unless onDrift is "overwrite". ${codes}`,
+        `Keys of where combine with AND: {"status": "expired", "plan": "trial"} deletes only rows matching both, while an empty {} scans the whole table and trips the gate on any table with more than ${maxRows} rows. ${tableNote}\n\n` +
+        `Matching more than ${maxRows} rows, removing more than ${maxDollars}, a table referenced by an ON DELETE CASCADE / SET NULL foreign key, or a configured per-run cap returns isError: true with status "blocked" and deletes nothing. rollikey_revert re-inserts the saved rows under their original ids (OVERRIDING SYSTEM VALUE), halting with code row_drift if an id was created again, or cascade_blocked if the restore would cascade through a foreign key. ${codes}`,
       inputSchema: documented(deleteRequestSchema, {
         runId,
         table: tableDoc,
@@ -501,7 +503,8 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       title: 'Authorize a Stripe payment hold (manual capture, revertable)',
       description:
         `Reserve funds on a card with a manual-capture Stripe payment intent, without charging it. Use it at the start of a run; use rollikey_stripe_capture_holds to charge the run's holds once the run is verified, and rollikey_stripe_refund for money already captured.\n\n` +
-        `With paymentMethodId the intent is confirmed at once and holdStatus is "requires_capture"; without it no funds are reserved and capture later skips the hold. Every call creates a new hold. rollikey_revert cancels an uncaptured hold and refunds a captured one. More than ${maxDollars} in one call, or a configured per-run dollar / item cap, ${blocked('sent to Stripe')}. A declined card returns status "error" and holds nothing; status "pending" means the Stripe outcome is unknown, and rollikey_revert reconciles it. ${codes}`,
+        `It needs a Stripe test-mode key (live keys are refused); in hosted Connect mode the hold is created on the connected account. With paymentMethodId the intent is confirmed at once and holdStatus is "requires_capture"; without it the intent stays unconfirmed, reserves nothing, and capture later skips it.\n\n` +
+        `More than ${maxDollars} in one call, or a configured cumulative per-run dollar / item cap, returns isError: true with status "blocked" before Stripe is called. A declined card returns status "error" and holds nothing. Every call creates a new hold, so never retry status "pending" (outcome unknown). rollikey_revert reconciles a pending hold, cancels an uncaptured one and refunds a captured one. ${codes}`,
       inputSchema: documented(authorizeHoldSchema, {
         runId: runIdDoc,
         amountCents: 'Amount to hold in the smallest currency unit.',
@@ -522,7 +525,8 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       title: 'Capture a run\'s verified Stripe holds (all or a subset)',
       description:
         `Charge the Stripe holds a run authorized with rollikey_stripe_authorize_hold; operator tool. Call it only after the run was verified with rollikey_get_run; call rollikey_revert instead to release the holds of a run that went wrong, and rollikey_stripe_refund to return money that was already captured.\n\n` +
-        `Omitting paymentIntentIds settles every open hold of the run; passing it captures only those, and an id that is not an applied hold of this run fails the whole call with code unknown_hold. Holds already captured, never confirmed, cancelled or expired land in skipped, and a hold whose capture fails lands in failed while the others still settle, without isError, so check failed. In hosted Connect mode each capture takes an application fee (feeCents). Safe to repeat, and not subject to the gate or per-run caps. A reverted run fails with code "run_fenced"; "run_busy" means retry shortly.`,
+        `Omitting paymentIntentIds settles every open hold of runId. Passing it captures only those: each listed pi_ id must be an applied authorize_hold step of this run, checked before any capture runs, so one unknown id fails the whole call with code unknown_hold.\n\n` +
+        `Settlement runs under the run's advisory lock, best effort and one hold at a time, each on its own account ({ stripeAccount } in hosted Connect mode, where capture also takes the application fee, feeCents). Holds already captured, never confirmed, cancelled or expired land in skipped, so repeating is safe. A failed capture lands in failed, without isError and without rolling back settled holds, so check failed. Exempt from the gate and per-run caps. Error codes: "run_fenced" (the run was reverted), "run_busy" (retry shortly).`,
       inputSchema: documented(captureHoldsSchema, {
         runId,
         paymentIntentIds: z.array(z.string().startsWith('pi_').max(255).describe('Payment intent id (pi_...).')).min(1).max(100).optional()
@@ -565,8 +569,9 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     {
       title: 'Put an S3 object (vault-snapshotted)',
       description:
-        `Create or overwrite one S3 object. Use rollikey_s3_delete_objects instead to remove objects. ${bucketNote}\n\n` +
-        `An existing key is first copied, with its headers and user metadata, into the recovery vault; rollikey_revert copies that version back, or deletes the object if the key was new, and halts with code object_drift if the object changed after the write, unless onDrift is "overwrite". Per-object ACLs are not restored. If the object changes while it is being vaulted, the call fails with code object_changed and writes nothing; a timeout leaves the step pending, and revert waits on it (code in_flight). Only a configured per-run item cap can block it (status "blocked"). ${codes}`,
+        `Create or overwrite one S3 object. Use it when uploading a new object or overwriting an existing key in S3; use rollikey_s3_delete_objects instead to remove keys or prefixes.\n\n` +
+        `Omitting bucket falls back to the server default bucket; the dedicated recovery-vault bucket is always refused. encoding sets how body is decoded into bytes: "utf8" (default) or "base64" for binary content. contentType, cacheControl, the other headers and metadata are persisted with the object and checked for drift on restore.\n\n` +
+        `An existing key is first copied into the vault, and rollikey_revert copies that version back; a brand-new key is deleted instead. rollikey_revert halts with code object_drift if the object changed after this write, unless its onDrift is "overwrite". It is exempt from the ${maxRows}-row / ${maxDollars} per-call gate; only a configured per-run item cap can block it (status "blocked"). A 4xx rejection marks the step failed, nothing written; a timeout leaves it pending, and revert waits (code in_flight). ${codes}`,
       inputSchema: documented(s3PutRequestSchema, {
         runId,
         bucket: bucketDoc,
@@ -649,7 +654,8 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       title: 'Edit, close or reopen GitHub issues or pull requests (snapshotted, bulk-gated)',
       description:
         `Edit, close or reopen existing GitHub issues or pull requests, snapshotting each one first so rollikey_revert can restore it. Use rollikey_github_create_item instead to open a new one. It never merges and never deletes.\n\n` +
-        `kind says what numbers refers to; one call cannot mix issues and pull requests. patch applies to every listed item and needs at least one field (else code invalid_patch): labels replaces the whole label set, and base is rejected for kind "issue". ${repoNote} Every item is read before any write, so a refusal or an unknown number changes nothing: more than ${bulk} numbers in one call, or a configured per-run item cap, returns isError: true with status "blocked" (logged in the run ledger). A GitHub failure mid-batch returns status "error" with the earlier items already changed and recorded, and rollikey_revert undoes exactly those. Revert restores only the patched fields, and halts with code item_drift if one changed again afterwards, unless onDrift is "overwrite". ${codes}`,
+        `owner and repo are a pair: pass both, or omit both for the server default repository. kind says what numbers refers to; one call cannot mix issues and pull requests. patch applies to every listed item: labels replaces the whole label set, and base retargets a pull request to a branch GitHub must accept, while kind "issue" rejects base (code invalid_patch) before any API call.\n\n` +
+        `More than ${bulk} numbers in one call, or a configured per-run item cap, returns isError: true with status "blocked" before any item is read. Every item is read before the first write, so an unknown number changes nothing; a GitHub failure mid-batch returns status "error" with the earlier items already changed and recorded, and rollikey_revert undoes exactly those. It restores and drift-checks only the patched fields, halting with code item_drift unless its onDrift is "overwrite". ${codes}`,
       inputSchema: z.object({
         runId,
         owner: githubUpdateRequestSchema.shape.owner.describe(githubTarget.owner),
@@ -679,8 +685,9 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     {
       title: 'Post a new Slack message (airlock for high-blast posts)',
       description:
-        `Post one new Slack message. Use rollikey_slack_edit_message instead to change a message that is already posted, and rollikey_send_email for email.\n\n` +
-        `A post that carries a broadcast mention (<!here>, <!channel>, <!everyone> or their @ forms), targets a channel matching the configured external / shared prefixes, or goes out through an incoming webhook is held in the ${hold}s airlock (status "held"), where rollikey_revert cancels it before delivery. Any other post is delivered at once (status "applied", with the ts rollikey_slack_edit_message needs), and revert deletes it; a webhook post already sent cannot be deleted. More than ${bulk} posts in one run, or a configured per-run item cap, returns isError: true with status "blocked" and posts nothing (logged in the run ledger). ${codes}`,
+        `Post one new Slack message to a channel or thread. Use rollikey_slack_edit_message instead to change a message that is already posted, and rollikey_send_email for email, which is always held.\n\n` +
+        `channel and text pick the route. A broadcast mention in text (<!here>, <!channel>, <!everyone> or their @ forms), a channel matching the configured external / shared prefixes, or a server posting through an incoming webhook instead of a bot token sends the post into the ${hold}s Redis airlock (status "held", no ts yet). Any other post is delivered at once by the bot (status "applied"), with the ts that rollikey_slack_edit_message and a threadTs reply need.\n\n` +
+        `rollikey_revert cancels a held post before delivery and deletes a post the bot already delivered; one delivered over a webhook cannot be recalled. More than ${bulk} posts in one run, or a configured per-run item cap, returns isError: true with status "blocked" and posts nothing. ${codes}`,
       inputSchema: documented(slackPostSchema, {
         runId,
         channel: channelDoc,
