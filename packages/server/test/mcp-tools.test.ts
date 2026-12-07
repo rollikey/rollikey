@@ -36,7 +36,7 @@ const engine = (config: typeof baseConfig): Rollikey =>
 async function connect(target: Rollikey, guards?: McpGuards): Promise<Client> {
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   await (guards ? createMcpServer(target, guards) : createMcpServer(target)).connect(serverSide);
-  const c = new Client({ name: 'mcp-tools-test', version: '0.2.0' });
+  const c = new Client({ name: 'mcp-tools-test', version: '0.2.4' });
   await c.connect(clientSide);
   return c;
 }
@@ -81,7 +81,7 @@ const ANNOTATIONS: Record<string, [readOnly: boolean, destructive: boolean, idem
 const EXPECTED = Object.keys(ANNOTATIONS);
 
 describe('tool annotations', () => {
-  it('lists exactly the 15 v0.2.0 tools, in order', async () => {
+  it('lists exactly the 15 v0.2.4 tools, in order', async () => {
     const { tools } = await client.listTools();
     assert.equal(EXPECTED.length, 15);
     assert.deepEqual(tools.map((t) => t.name), EXPECTED);
@@ -126,7 +126,7 @@ describe('protocol introspection', () => {
   it('advertises server instructions covering runId, get_run, capture and revert', () => {
     const text = client.getInstructions() ?? '';
     for (const s of ['runId', 'rollikey_get_run', 'rollikey_stripe_capture_holds', 'rollikey_revert', 'LIFO', 'stepStatus', 'paymentIntentIds']) assert.ok(text.includes(s), s);
-    assert.equal(client.getServerVersion()?.version, '0.2.0');
+    assert.equal(client.getServerVersion()?.version, '0.2.4');
   });
 
   it('every tool has a title and a flat, fully described input and output schema', async () => {

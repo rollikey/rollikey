@@ -317,7 +317,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
   const hold = sp.config.airlock.holdSeconds;
   const operatorTools = !guards.hideOperatorTools;
   const server = new McpServer(
-    { name: 'rollikey', version: '0.2.0' },
+    { name: 'rollikey', version: '0.2.4' },
     { capabilities: { tools: {}, prompts: {}, resources: {} }, instructions: serverInstructions(hold, operatorTools) },
   );
   const { maxRows, maxAmountCents } = sp.config.gate;

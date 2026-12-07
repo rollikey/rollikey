@@ -1,6 +1,6 @@
 {
   "name": "@rollikey/sdk",
-  "version": "0.2.0",
+  "version": "0.2.4",
   "description": "Typed client for Rollikey: blast-radius gate, airlock and one-call revert for AI agent actions",
   "license": "MIT",
   "repository": {

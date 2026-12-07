@@ -237,7 +237,7 @@ export class RollikeyClient {
   ) {}
 
   static async connect(transport: Transport, opts: RollikeyClientOptions = {}): Promise<RollikeyClient> {
-    const client = new Client({ name: 'rollikey-sdk', version: '0.2.0' });
+    const client = new Client({ name: 'rollikey-sdk', version: '0.2.4' });
     await client.connect(transport);
     return new RollikeyClient(client, { throwOnBlocked: opts.throwOnBlocked ?? true });
   }
