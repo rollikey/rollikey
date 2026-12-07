@@ -43,9 +43,10 @@ Bulk spikes are blocked before they execute (more than 10 rows/objects, more tha
 { "mcpServers": { "rollikey": { "command": "npx", "args": ["-y", "@rollikey/mcp"], "env": { "DATABASE_URL": "postgres://…", "REDIS_URL": "redis://…" } } } }
 ```
 
-Tools: `rollikey_db_update`, `rollikey_db_delete`, `rollikey_stripe_refund`, `rollikey_stripe_authorize_hold`,
-`rollikey_stripe_capture_holds`, `rollikey_send_email`, `rollikey_s3_*`, `rollikey_github_*`, `rollikey_slack_*`,
-`rollikey_revert`, `rollikey_get_run`. Pass the same `runId` on every call of one agent session.
+Tools: `rollikey_db_insert`, `rollikey_db_update`, `rollikey_db_delete`, `rollikey_stripe_authorize_hold`,
+`rollikey_stripe_capture_holds`, `rollikey_stripe_refund`, `rollikey_s3_put_object`, `rollikey_s3_delete_objects`,
+`rollikey_github_create_item`, `rollikey_github_update_items`, `rollikey_slack_post`, `rollikey_slack_edit_message`,
+`rollikey_send_email`, `rollikey_revert`, `rollikey_get_run`. Pass the same `runId` on every call of one agent session.
 
 ### Anthropic tool calls
 

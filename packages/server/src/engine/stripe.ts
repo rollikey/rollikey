@@ -70,7 +70,12 @@ export const authorizeHoldSchema = z.object({
 });
 export type AuthorizeHoldRequest = z.input<typeof authorizeHoldSchema>;
 
-export const captureHoldsSchema = z.object({ runId: z.string() });
+export const captureHoldsSchema = z.object({
+  runId: z.string(),
+  /** Omit to settle every open hold of the run; pass ids to capture only that subset. */
+  paymentIntentIds: z.array(z.string().startsWith('pi_').max(255)).min(1).max(100).optional(),
+});
+export type CaptureHoldsRequest = z.input<typeof captureHoldsSchema>;
 
 export type AuthorizeHoldResult =
   | { status: 'applied'; runId: string; seq: number; snapshotId: string; amountCents: number; paymentIntentId: string; holdStatus: string; feeCents: number }
@@ -323,8 +328,8 @@ export class StripeProxy {
    * never stops the others. In hosted Connect mode the application fee (feeBps) is taken on capture;
    * a cancelled hold never pays a fee.
    */
-  async captureHolds(input: { runId: string }): Promise<CaptureHoldsResult> {
-    const { runId } = captureHoldsSchema.parse(input);
+  async captureHolds(input: CaptureHoldsRequest): Promise<CaptureHoldsResult> {
+    const { runId, paymentIntentIds } = captureHoldsSchema.parse(input);
     assertRunId(runId);
     const stripe = this.stripe;
     const client = await this.deps.pool.connect();
@@ -344,10 +349,24 @@ export class StripeProxy {
       }
       await client.query('SET lock_timeout = 0');
       await assertNotFenced(client, runId);
-      const { rows } = await client.query<SnapshotRow>(
+      const { rows: applied } = await client.query<SnapshotRow>(
         `SELECT * FROM rollikey_snapshots WHERE run_id = $1 AND action_type = 'stripe.authorize_hold' AND status = 'applied' ORDER BY seq`,
         [runId],
       );
+      let rows = applied;
+      if (paymentIntentIds) {
+        const wanted = new Set(paymentIntentIds);
+        const known = new Set(applied.map((snap) => (snap.after_state as HoldState | null)?.paymentIntentId));
+        const unknown = [...wanted].filter((id) => !known.has(id));
+        if (unknown.length > 0) {
+          throw new RollikeyError(
+            'unknown_hold',
+            `${unknown.join(', ')} ${unknown.length > 1 ? 'are' : 'is'} not an applied stripe.authorize_hold of run "${runId}"; nothing was captured`,
+            { paymentIntentIds: unknown },
+          );
+        }
+        rows = applied.filter((snap) => wanted.has((snap.after_state as HoldState).paymentIntentId!));
+      }
       const captured: CaptureHoldsResult['captured'] = [];
       const skipped: string[] = [];
       const failed: CaptureHoldsResult['failed'] = [];

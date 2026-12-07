@@ -40,8 +40,19 @@ export const deleteRequestSchema = z.object({
   where: whereSchema,
 });
 
+/** Rows to insert: column -> scalar. More rows than the per-call row limit reach the gate, never the table. */
+export const insertRequestSchema = z.object({
+  runId: z.string(),
+  table: z.string(),
+  rows: z.array(setSchema).min(1).max(1000),
+});
+
 export type UpdateRequest = z.infer<typeof updateRequestSchema>;
 export type DeleteRequest = z.infer<typeof deleteRequestSchema>;
+export type InsertRequest = z.infer<typeof insertRequestSchema>;
+
+/** After State of a db.insert snapshot: the rows exactly as Postgres stored them. */
+export interface InsertedState { table: string; pkColumn: 'id'; rows: Record<string, unknown>[] }
 export type Where = z.infer<typeof whereSchema>;
 
 export type MutationResult =
@@ -479,6 +490,96 @@ export class PostgresProxy {
     return this.mutate('pg.delete', req, undefined);
   }
 
+  /**
+   * Insert rows into one validated table. Same transaction discipline as update / delete: run lock,
+   * table lock, catalog validation, gate, write, read-back and snapshot commit together.
+   */
+  async insert(input: InsertRequest): Promise<MutationResult> {
+    const req = insertRequestSchema.parse(input);
+    assertRunId(req.runId);
+    const { pool, catalog, limits } = this.deps;
+    const table = qualified(req.table);
+    catalog.assertName(req.table);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await lockRunXact(client, req.runId);
+      await client.query(`SET LOCAL lock_timeout = '5s'`);
+      const lockedTable = await TableCatalog.lockAndValidate(client, req.table);
+      const { columnTypes, idType } = lockedTable;
+      catalog.invalidate(req.table);
+      const cols = await catalog.columns(req.table, client);
+      const insertable = await catalog.insertable(req.table, client);
+      const identityAlways = await catalog.identityAlways(req.table, client);
+      for (const [i, row] of req.rows.entries()) {
+        const keys = Object.keys(row);
+        if (keys.length === 0) throw new RollikeyError('empty_row', `rows[${i}] needs at least one column`);
+        for (const k of keys) {
+          assertColumn(cols, k, req.table);
+          if (!insertable.has(k)) throw new RollikeyError('generated_column', `Column "${k}" of "${req.table}" is generated and cannot be inserted`);
+          if (identityAlways.has(k)) throw new RollikeyError('identity_column', `Column "${k}" of "${req.table}" is GENERATED ALWAYS AS IDENTITY; omit it and Postgres assigns the value`);
+        }
+      }
+      const seq = await nextSeq(client, req.runId);
+      const amountCents = this.moneyInserted(req.rows);
+      const decision = evaluateGate({ rowsAffected: req.rows.length, amountCents }, limits);
+      if (!decision.allowed) {
+        const snap = await insertSnapshot(client, {
+          runId: req.runId, seq, actionType: 'db.insert', target: req.table, status: 'blocked', request: req,
+          beforeState: null, rowsAffected: req.rows.length, amountCents, blockReason: decision.reason,
+        });
+        await client.query('COMMIT');
+        return { status: 'blocked', runId: req.runId, seq, snapshotId: snap.id, rowsMatched: req.rows.length, amountCents, reason: decision.reason };
+      }
+
+      const inserted: Row[] = [];
+      const raws: string[] = [];
+      for (const g of groupBySignature(req.rows, (row) => Object.keys(row).sort())) {
+        const res = await client.query<{ row: Row; raw: string }>(
+          `INSERT INTO ${table} AS t (${g.cols.map(quoteIdent).join(', ')})
+           SELECT ${g.cols.map((c) => `r.${quoteIdent(c)}`).join(', ')}
+             FROM jsonb_populate_recordset(NULL::${table}, $1::jsonb) AS r
+           RETURNING to_jsonb(t) AS row, to_jsonb(t)::text AS raw`,
+          [JSON.stringify(g.rows)],
+        );
+        assertRowCount(res.rows.length, g.rows.length, 'inserted', req.table);
+        for (const r of res.rows) { inserted.push(r.row); raws.push(r.raw); }
+      }
+      await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+      await assertLossless(client, inserted, raws, `Inserted rows of "${req.table}"`);
+      const ids = inserted.map((r) => r.id);
+      await this.assertFaithful(client, lockedTable, req.table, ids, 'would hold after the insert');
+      const { rows: stored } = await client.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM ONLY ${table} AS t WHERE t.id = ANY($1::pg_catalog.${idType}[])`, [ids]);
+      assertRowCount(stored[0]!.n, req.rows.length, 'inserted', req.table);
+
+      const afterState: InsertedState = { table: req.table, pkColumn: 'id', rows: inserted };
+      const snap = await insertSnapshot(client, {
+        runId: req.runId, seq, actionType: 'db.insert', target: req.table, status: 'applied', request: req,
+        beforeState: null, afterState, rowsAffected: inserted.length, amountCents, columnTypes,
+      });
+      await client.query('COMMIT');
+      return { status: 'applied', runId: req.runId, seq, snapshotId: snap.id, rowsAffected: inserted.length, amountCents, rows: inserted };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw asRunBusy(err, req.runId);
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Total absolute value the new rows carry in the configured monetary columns. */
+  moneyInserted(rows: readonly Record<string, unknown>[]): number {
+    let total = 0;
+    for (const col of this.deps.monetaryColumns) {
+      for (const row of rows) {
+        const n = Number(row[col] ?? 0);
+        if (Number.isFinite(n)) total += Math.abs(n);
+      }
+    }
+    return total;
+  }
+
   private async mutate(
     kind: 'pg.update' | 'pg.delete',
     req: { runId: string; table: string; where: Where },
@@ -690,6 +791,7 @@ export class PostgresProxy {
   // -------------------------------------------------------------------------
 
   async restore(client: pg.PoolClient, snap: SnapshotRow, opts: RestoreOptions = { onDrift: 'halt' }): Promise<Record<string, unknown>> {
+    if (snap.action_type === 'db.insert') return this.removeInserted(client, snap, opts);
     const tableName = snap.target;
     const { catalog } = this.deps;
     const table = qualified(tableName);
@@ -925,6 +1027,149 @@ export class PostgresProxy {
       ...(alreadyRestored.length ? { alreadyRestored } : {}),
       ...(drifted.length ? { overwritten: true } : {}),
       ...(isUpdate ? { columns: touched } : {}),
+    };
+  }
+
+  /**
+   * Inverse of insert(): delete exactly the rows the agent inserted, in revert()'s transaction.
+   * A row that is already gone equals its Before State (absent) and is left alone; a row whose saved
+   * columns no longer read as inserted was edited afterwards and halts the step under onDrift 'halt'.
+   */
+  private async removeInserted(client: pg.PoolClient, snap: SnapshotRow, opts: RestoreOptions): Promise<Record<string, unknown>> {
+    const tableName = snap.target;
+    const { catalog } = this.deps;
+    const table = qualified(tableName);
+    catalog.assertName(tableName);
+    await client.query(`SET LOCAL lock_timeout = '5s'`);
+    let locked: LockedTable;
+    try {
+      locked = await TableCatalog.lockAndValidate(client, tableName);
+    } catch (err) {
+      throw asRunBusy(err, snap.run_id);
+    }
+    const { oid, columnTypes: liveTypes, idType } = locked;
+    catalog.invalidate(tableName);
+    const cols = await catalog.columns(tableName, client);
+    const after = (snap.after_state ?? null) as InsertedState | null;
+    const rows = after?.rows ?? [];
+    if (rows.length === 0) return { type: 'rows_removed', table: tableName, removedIds: [], drifted: [] };
+
+    const { rows: exact } = await client.query<{ ok: boolean }>(
+      `SELECT after_state = $2::jsonb AS ok FROM rollikey_snapshots WHERE id = $1`,
+      [snap.id, JSON.stringify(snap.after_state)],
+    );
+    if (exact[0] && !exact[0].ok) {
+      throw new RollikeyError('unsafe_numeric', `Snapshot ${snap.id} contains a numeric value JavaScript cannot represent exactly; remove the rows manually`);
+    }
+
+    const saved = [...new Set(rows.flatMap((r) => Object.keys(r)))];
+    const missing = saved.filter((c) => !cols.has(c));
+    const recordedTypes = (snap.column_types ?? null) as Record<string, string> | null;
+    const altered = recordedTypes
+      ? saved.filter((c) => recordedTypes[c] !== undefined && liveTypes[c] !== undefined && recordedTypes[c] !== liveTypes[c])
+      : [];
+    if ((missing.length > 0 || altered.length > 0) && opts.onDrift === 'halt') {
+      const why = [
+        ...(missing.length ? [`column(s) ${missing.join(', ')} no longer exist`] : []),
+        ...(altered.length ? [`column(s) ${altered.map((c) => `${c} (${recordedTypes![c]} -> ${liveTypes[c]})`).join(', ')} changed type`] : []),
+      ];
+      throw new RollikeyError(
+        'schema_drift',
+        `The schema of "${tableName}" changed after the agent's db.insert: ${why.join('; ')}; the inserted rows can no longer be compared with what was inserted. ` +
+          `Review, then revert with { onDrift: 'overwrite' } to delete them anyway (or skip this step)`,
+        { table: tableName, missingColumns: missing, readOnlyColumns: [], alteredColumns: altered },
+      );
+    }
+
+    const comparable = new Set(saved.filter((c) => cols.has(c) && !altered.includes(c)));
+    const plan: { id: unknown; present: boolean; drifted: boolean }[] = [];
+    for (const row of rows) {
+      const keys = Object.keys(row).filter((c) => comparable.has(c));
+      const odd = unfaithfulExpr(locked, keys);
+      const { rows: current } = await client.query<{ matches: boolean | null; unfaithful: boolean }>(
+        `SELECT (SELECT COALESCE(bool_and((to_jsonb(t) -> k) IS NOT DISTINCT FROM ($2::jsonb -> k)), true)
+                   FROM unnest($3::text[]) AS k) AS matches,
+                ${odd ?? 'false'} AS unfaithful
+           FROM ONLY ${table} AS t WHERE t.id = $1::pg_catalog.${idType} FOR UPDATE`,
+        [row.id, JSON.stringify(row), keys],
+      );
+      const present = current.length > 0;
+      plan.push({ id: row.id, present, drifted: present && (current[0]!.matches !== true || current[0]!.unfaithful === true) });
+    }
+    const drifted = plan.filter((p) => p.drifted).map((p) => p.id);
+    if (drifted.length > 0 && opts.onDrift === 'halt') {
+      throw new RollikeyError(
+        'row_drift',
+        `${drifted.length} row(s) of "${tableName}" changed after the agent's db.insert (ids ${drifted.slice(0, 20).join(', ')}); ` +
+          `halted to preserve the newer edits. Review, then revert with { onDrift: 'overwrite' } to delete them anyway`,
+        { drifted, table: tableName },
+      );
+    }
+
+    const present = plan.filter((p) => p.present).map((p) => p.id);
+    const alreadyRemoved = plan.filter((p) => !p.present).map((p) => p.id);
+    if (present.length > 0) {
+      const { rows: fks } = await client.query<{ constraint: string; child: string; action: string; cols: string[]; ref_cols: string[] }>(
+        `SELECT c.conname AS constraint, c.conrelid::regclass::text AS child,
+                CASE c.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'n' THEN 'SET NULL' ELSE 'SET DEFAULT' END AS action,
+                ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY AS k(n, o) JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.n ORDER BY k.o) AS cols,
+                ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY AS k(n, o) JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.n ORDER BY k.o) AS ref_cols
+           FROM pg_constraint c
+          WHERE c.contype = 'f' AND c.confrelid = $1::oid AND c.confdeltype IN ('c', 'n', 'd')
+          ORDER BY c.conname`,
+        [oid],
+      );
+      const cascades: typeof fks = [];
+      for (const fk of fks) {
+        const match = fk.cols.map((c, i) => `x.${quoteIdent(c)} = p.${quoteIdent(fk.ref_cols[i]!)}`).join(' AND ');
+        const { rowCount } = await client.query(
+          `SELECT 1 FROM ${fk.child} AS x JOIN ONLY ${table} AS p ON ${match} WHERE p.id = ANY($1::pg_catalog.${idType}[]) LIMIT 1`,
+          [present],
+        );
+        if (rowCount) cascades.push(fk);
+      }
+      if (cascades.length > 0) {
+        throw new RollikeyError(
+          'cascade_blocked',
+          `Deleting the inserted row(s) of "${tableName}" would also change rows that are not part of this snapshot (${cascades
+            .map((c) => `${c.child} ON DELETE ${c.action} via ${c.constraint}`).join('; ')}); remove them manually (or skip this step)`,
+          { table: tableName, cascades: cascades.map(({ constraint, child, action }) => ({ constraint, child, action, on: 'DELETE' })) },
+        );
+      }
+      const res = await client.query(`DELETE FROM ONLY ${table} AS t WHERE t.id = ANY($1::pg_catalog.${idType}[]) RETURNING t.id`, [present]);
+      if (res.rows.length !== present.length) {
+        throw new RollikeyError('restore_verification_failed', `Removing inserted rows of "${tableName}" deleted ${res.rows.length} of ${present.length} row(s) (a trigger skipped some); rolled back`, { table: tableName });
+      }
+      try {
+        await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+      } catch (err) {
+        const e = err as Error & { code?: string; constraint?: string };
+        if (typeof e.code === 'string' && e.code.startsWith('23')) {
+          throw new RollikeyError(
+            'restore_verification_failed',
+            `Removing inserted rows of "${tableName}" violates a deferred constraint${e.constraint ? ` (${e.constraint})` : ''}: ${e.message}; rolled back`,
+            { table: tableName, ...(e.constraint ? { constraint: e.constraint } : {}) },
+          );
+        }
+        throw err;
+      }
+      const { rows: left } = await client.query<{ id: unknown }>(
+        `SELECT t.id FROM ONLY ${table} AS t WHERE t.id = ANY($1::pg_catalog.${idType}[]) ORDER BY t.id`, [present]);
+      if (left.length > 0) {
+        throw new RollikeyError(
+          'restore_verification_failed',
+          `${left.length} inserted row(s) of "${tableName}" still exist after the delete (ids ${left.slice(0, 20).map((r) => String(r.id)).join(', ')}); rolled back`,
+          { table: tableName, ids: left.map((r) => r.id) },
+        );
+      }
+    }
+    return {
+      type: 'rows_removed',
+      table: tableName,
+      removedIds: present,
+      drifted,
+      ...(alreadyRemoved.length ? { alreadyRemoved } : {}),
+      ...(drifted.length ? { overwritten: true } : {}),
     };
   }
 }

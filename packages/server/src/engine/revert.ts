@@ -3,7 +3,7 @@ import type { Airlock } from './airlock.js';
 import type { S3Proxy } from './s3.js';
 import type { GitHubProxy } from './github.js';
 import type { SlackProxy } from './slack.js';
-import { LATE_SIDE_EFFECT, RollikeyError, assertRunId, fenceRun, runLockKey, type OnDrift, type SnapshotRow } from './ledger.js';
+import { LATE_SIDE_EFFECT, RollikeyError, assertRunId, fenceRun, isLocalDbAction, runLockKey, type OnDrift, type SnapshotRow } from './ledger.js';
 import type { PostgresProxy } from './postgres.js';
 import type { StripeProxy } from './stripe.js';
 
@@ -16,9 +16,9 @@ export interface RevertStep {
   status: 'reverted' | 'revert_failed' | 'skipped';
   compensation?: Record<string, unknown>;
   error?: string;
-  /** Error code (e.g. row_drift, object_drift, item_drift, in_flight, run_busy). */
+  /** Error code (e.g. row_drift, object_drift, item_drift, message_drift, pull_merged, in_flight, run_busy). */
   code?: string;
-  /** Ids / keys / numbers whose live state changed after the agent's action. */
+  /** Ids / keys / numbers / message ts whose live state changed after the agent's action. */
   drifted?: unknown[];
 }
 
@@ -156,7 +156,7 @@ export async function revertRun(deps: RevertDeps, runId: string, opts: RevertOpt
       let claimed = false;
       try {
         let compensation: Record<string, unknown>;
-        if (listed.action_type.startsWith('pg.')) {
+        if (isLocalDbAction(listed.action_type)) {
           await client.query('BEGIN');
           const { rows } = await client.query<SnapshotRow>(
             `SELECT * FROM rollikey_snapshots WHERE id = $1 AND status IN ${REVERTABLE} FOR UPDATE`,
@@ -200,7 +200,7 @@ export async function revertRun(deps: RevertDeps, runId: string, opts: RevertOpt
           if (snap.action_type.startsWith('stripe.')) compensation = await deps.stripe.compensate(snap, client);
           else if (snap.action_type.startsWith('s3.')) compensation = await deps.s3.restore(snap, { onDrift });
           else if (snap.action_type.startsWith('github.')) compensation = await deps.github.restore(snap, { onDrift });
-          else if (snap.action_type.startsWith('slack.')) compensation = await deps.slack.compensate(snap, client);
+          else if (snap.action_type.startsWith('slack.')) compensation = await deps.slack.compensate(snap, client, { onDrift });
           else throw new RollikeyError('unknown_action', `No inverse for ${snap.action_type}`);
           await markReverted(client, snap.id, compensation, ['reverting']);
         }
@@ -213,7 +213,7 @@ export async function revertRun(deps: RevertDeps, runId: string, opts: RevertOpt
         // A step that failed before it was claimed keeps its status when it is an in-flight hold, or
         // a receiptless 'pending' row (e.g. prepare() failed): the next revert checks it afresh
         // (window, receipt) instead of finding a 'revert_failed' row that bypasses the hold.
-        const unclaimed = !claimed && !listed.action_type.startsWith('pg.');
+        const unclaimed = !claimed && !isLocalDbAction(listed.action_type);
         const leavePending = unclaimed && (e.code === 'in_flight' || (listed.status === 'pending' && listed.after_state === null));
         if (!leavePending) await client.query(
           `UPDATE rollikey_snapshots

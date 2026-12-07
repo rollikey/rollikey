@@ -2,7 +2,7 @@ import type pg from 'pg';
 import type { Redis } from 'ioredis';
 import { z } from 'zod';
 import { STALE_RELEASING_SECONDS, delHolds, notFencedSql, redisHoldSeconds } from './airlock.js';
-import { RollikeyError, assertRunId, completeAction, evaluateBulk, failAction, lockRunXact, noteActionError, recordAction, rethrowLate, type SnapshotRow } from './ledger.js';
+import { RollikeyError, assertRunId, completeAction, evaluateBulk, failAction, lockRunXact, noteActionError, recordAction, rethrowLate, type RestoreOptions, type SnapshotRow } from './ledger.js';
 
 /** Slack (or the local sink) definitively refused the post: it certainly was not delivered. */
 export class SlackRejectedError extends Error {
@@ -20,6 +20,7 @@ export class SlackApiError extends Error {
 export const DEFINITIVE_SLACK_ERRORS: ReadonlySet<string> = new Set([
   'channel_not_found', 'not_in_channel', 'is_archived', 'msg_too_long', 'no_text', 'invalid_auth', 'not_authed',
   'account_inactive', 'token_revoked', 'missing_scope', 'ratelimited', 'invalid_arguments',
+  'message_not_found', 'cant_update_message', 'edit_window_closed',
 ]);
 interface Delivered { ts: string; channelId: string; backend: SlackBackendName }
 
@@ -30,6 +31,13 @@ export const slackPostSchema = z.object({
   threadTs: z.string().optional(),
 });
 export const slackArchiveSchema = z.object({ runId: z.string(), channel: z.string().regex(/^#?[A-Za-z0-9._-]{1,80}$/) });
+export const slackEditSchema = z.object({
+  runId: z.string(),
+  channel: z.string().regex(/^#?[A-Za-z0-9._-]{1,80}$/, 'invalid channel'),
+  ts: z.string().regex(/^\d{1,12}\.\d{1,24}$/, 'invalid message ts'),
+  text: z.string().min(1).max(4000),
+});
+export type SlackEditRequest = z.input<typeof slackEditSchema>;
 export type SlackPostRequest = z.input<typeof slackPostSchema>;
 export type SlackArchiveRequest = z.input<typeof slackArchiveSchema>;
 
@@ -38,7 +46,14 @@ export type SlackResult =
   | { status: 'applied'; runId: string; seq: number; snapshotId: string; channel: string; ts: string; backend: SlackBackendName; amountCents: 0 }
   | { status: 'blocked'; runId: string; seq: number; snapshotId: string; reason: string; amountCents: 0 };
 
+export type SlackEditResult =
+  | { status: 'applied'; runId: string; seq: number; snapshotId: string; channel: string; ts: string; backend: SlackBackendName; previousText: string; amountCents: 0 }
+  | { status: 'blocked'; runId: string; seq: number; snapshotId: string; reason: string; amountCents: 0 };
+
 export type SlackBackendName = 'sink' | 'bot' | 'webhook';
+
+/** Before / After State of a slack.edit_message snapshot. */
+interface EditState { channel: string; ts: string; text: string; channelId?: string; backend?: SlackBackendName }
 
 export interface SlackQueueRow {
   id: string; run_id: string; status: 'held' | 'releasing' | 'released' | 'cancelled' | 'failed'; channel: string; text: string;
@@ -111,6 +126,16 @@ function hasBroadcastMention(text: string): boolean {
     pos = j;
   }
   return false;
+}
+/** The distinct broadcast mentions in a text: "here", "channel", "everyone" or "subteam^<id>". */
+export function broadcastMentions(text: string): Set<string> {
+  const found = new Set<string>();
+  for (const m of text.matchAll(/(?:^|[^\w])@(channel|here|everyone)\b/gi)) found.add(m[1]!.toLowerCase());
+  for (const m of text.matchAll(/<!([A-Za-z0-9^_-]+)(?:\|[^>]*)?>/g)) {
+    const head = m[1]!.toLowerCase();
+    if (head === 'here' || head === 'channel' || head === 'everyone' || (head.startsWith('subteam^') && head.length > 8)) found.add(head);
+  }
+  return found;
 }
 export const slackHoldKey = (id: string) => `rollikey:slack:hold:${id}`;
 const MAX_ATTEMPTS = 5;
@@ -196,6 +221,131 @@ export class SlackProxy {
     return { status: 'applied', ...base, ts: sent.ts, backend: sent.backend };
   }
 
+  /**
+   * Where a message lives and how to reach it: the bot (Slack Web API, addressed by the channel ID
+   * recorded when Rollikey posted it, else the channel as given) or the local sink. Incoming-webhook
+   * posts have no ts Slack accepts for an edit.
+   */
+  private async locate(channel: string, ts: string, db: Db, recorded?: SlackBackendName): Promise<{ backend: 'bot' | 'sink'; channelId: string }> {
+    const backend = recorded ?? this.backend;
+    if (backend === 'webhook') throw new RollikeyError('slack_not_editable', 'Messages posted through an incoming webhook cannot be read or edited; configure SLACK_BOT_TOKEN');
+    if (backend === 'sink') return { backend, channelId: channel };
+    if (!this.deps.botToken) {
+      throw new RollikeyError('slack_not_configured', `Slack message ${ts} in ${channel} belongs to the bot, but SLACK_BOT_TOKEN is not set; set it and retry (nothing was changed)`);
+    }
+    const { rows } = await db.query<{ channel_id: string | null }>(
+      `SELECT after_state->>'channelId' AS channel_id FROM rollikey_snapshots
+        WHERE action_type = 'slack.post' AND after_state->>'ts' = $1 AND after_state->>'channelId' IS NOT NULL
+       UNION ALL
+       SELECT message_channel FROM rollikey_slack_queue WHERE message_ts = $1 AND message_channel IS NOT NULL
+       LIMIT 1`,
+      [ts],
+    );
+    return { backend, channelId: rows[0]?.channel_id ?? channel };
+  }
+
+  /** The live text of one message, or null when it does not exist (or was deleted). */
+  private async readText(at: { backend: 'bot' | 'sink'; channelId: string }, ts: string, db: Db): Promise<string | null> {
+    if (at.backend === 'bot') {
+      const r = await this.slackApi('conversations.history', { channel: at.channelId, latest: ts, oldest: ts, inclusive: true, limit: 1 }, true);
+      const hit = (Array.isArray(r.messages) ? r.messages : []).find((m) => (m as { ts?: unknown } | null)?.ts === ts) as { text?: unknown } | undefined;
+      return hit && typeof hit.text === 'string' ? hit.text : null;
+    }
+    const { rows } = await db.query<{ text: string }>(
+      'SELECT text FROM rollikey_slack_sink WHERE ts = $1 AND channel = $2 AND NOT deleted', [ts, at.channelId]);
+    return rows[0]?.text ?? null;
+  }
+
+  /** Replace the text of one message, only while it still reads `expected`; returns the text as stored. */
+  private async writeText(at: { backend: 'bot' | 'sink'; channelId: string }, ts: string, text: string, expected: string, db: Db): Promise<string> {
+    if (at.backend === 'bot') {
+      const r = await this.slackApi('chat.update', { channel: at.channelId, ts, text });
+      return typeof r.text === 'string' ? r.text : text;
+    }
+    const res = await db.query(
+      'UPDATE rollikey_slack_sink SET text = $3, edited = true WHERE ts = $1 AND channel = $2 AND NOT deleted AND text = $4', [ts, at.channelId, text, expected]);
+    if (res.rowCount !== 1) throw new SlackRejectedError(`Slack sink message ${ts} changed or disappeared before the edit; nothing was written`, 'message_not_found');
+    return text;
+  }
+
+  /**
+   * Edit the text of one existing bot (or sink) message. The current text is read and snapshotted
+   * first; an edit that adds a broadcast mention the message did not carry is blocked, because an
+   * edit bypasses the airlock a new broadcast post would go through.
+   */
+  async editMessage(input: SlackEditRequest): Promise<SlackEditResult> {
+    const req = slackEditSchema.parse(input);
+    assertRunId(req.runId);
+    const channel = this.norm(req.channel);
+    const { pool } = this.deps;
+    const blockedWith = async (reason: string): Promise<SlackEditResult> => {
+      const snap = await recordAction(pool, { runId: req.runId, actionType: 'slack.edit_message', target: `#${channel}`, status: 'blocked', request: req, beforeState: { channel, ts: req.ts }, rowsAffected: 1, amountCents: 0, blockReason: reason });
+      return { status: 'blocked', runId: req.runId, seq: snap.seq, snapshotId: snap.id, reason, amountCents: 0 };
+    };
+    const { rows: cnt } = await pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM rollikey_snapshots WHERE run_id = $1 AND action_type = 'slack.edit_message' AND status <> 'blocked'`, [req.runId]);
+    const bulk = evaluateBulk(cnt[0]!.n + 1, this.deps.maxBulkItems, 'Slack message edits in this run');
+    if (bulk) return blockedWith(bulk);
+    const at = await this.locate(channel, req.ts, pool);
+    const previous = await this.readText(at, req.ts, pool);
+    if (previous === null) throw new RollikeyError('message_not_found', `No Slack message ${req.ts} in #${channel}`);
+    const had = broadcastMentions(previous);
+    const added = [...broadcastMentions(req.text)].filter((m) => !had.has(m));
+    if (added.length > 0) {
+      return blockedWith(`Broadcast gate: the edit would add a broadcast mention (${added.map((m) => `<!${m}>`).join(', ')}) to a message that is already posted, bypassing the airlock`);
+    }
+    const before: EditState = { channel, ts: req.ts, text: previous, channelId: at.channelId, backend: at.backend };
+    const snap = await recordAction(pool, { runId: req.runId, actionType: 'slack.edit_message', target: `#${channel}`, status: 'pending', request: req, beforeState: before, rowsAffected: 1, amountCents: 0 });
+    let stored: string;
+    try {
+      stored = await this.writeText(at, req.ts, req.text, previous, pool);
+    } catch (err) {
+      if (err instanceof SlackRejectedError) await failAction(pool, snap.id, err.message).catch(() => {});
+      else await noteActionError(pool, snap.id, `edit outcome unknown: ${(err as Error).message}`).catch(() => {});
+      throw err;
+    }
+    const receipt: EditState = { ...before, text: stored };
+    try {
+      await completeAction(pool, snap.id, receipt);
+    } catch (err) {
+      await noteActionError(pool, snap.id, (err as Error).message, receipt).catch(rethrowLate);
+      throw err;
+    }
+    return { status: 'applied', runId: req.runId, seq: snap.seq, snapshotId: snap.id, channel, ts: req.ts, backend: at.backend, previousText: previous, amountCents: 0 };
+  }
+
+  /**
+   * Inverse of editMessage(): write the saved text back through the backend the edit used. Live text
+   * that is neither the saved text (already restored) nor what the agent wrote is drift.
+   */
+  private async restoreEdit(snap: SnapshotRow, db: Db, opts: RestoreOptions): Promise<Record<string, unknown>> {
+    const before = snap.before_state as EditState;
+    const after = (snap.after_state ?? null) as EditState | null;
+    const expected = after?.text ?? ((snap.request ?? {}) as { text?: string }).text;
+    const at = await this.locate(before.channelId ?? before.channel, before.ts, db, before.backend);
+    if (before.channelId) at.channelId = before.channelId;
+    const base = { type: 'slack_message_restored', channel: before.channel, ts: before.ts, backend: at.backend };
+    const live = await this.readText(at, before.ts, db);
+    if (live === null) return { ...base, drifted: [], note: 'Message was already gone' };
+    if (live === before.text) return { ...base, drifted: [], unchanged: true };
+    const drifted = live === expected ? [] : [before.ts];
+    if (drifted.length > 0 && opts.onDrift === 'halt') {
+      throw new RollikeyError(
+        'message_drift',
+        `Slack message ${before.ts} in #${before.channel} was edited again after the agent; halted to preserve the newer text. ` +
+          `Review, then revert with { onDrift: 'overwrite' } to restore the saved text anyway`,
+        { drifted, channel: before.channel },
+      );
+    }
+    try {
+      await this.writeText(at, before.ts, before.text, live, db);
+    } catch (err) {
+      if ((err as { slackError?: string }).slackError === 'message_not_found') return { ...base, drifted, note: 'Message was already gone' };
+      throw err;
+    }
+    return { ...base, drifted, ...(drifted.length ? { overwritten: true } : {}) };
+  }
+
   /** Channel archiving is never allowed through the proxy: always blocked, always recorded. */
   async archiveChannel(input: SlackArchiveRequest): Promise<SlackResult> {
     const req = slackArchiveSchema.parse(input);
@@ -243,9 +393,12 @@ export class SlackProxy {
     return { ts: rows[0]!.ts, channelId: m.channel, backend: 'sink' };
   }
 
-  private async slackApi(method: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  /** Write methods take JSON; read methods such as conversations.history only accept form-encoded arguments. */
+  private async slackApi(method: string, body: Record<string, unknown>, form = false): Promise<Record<string, unknown>> {
     const res = await fetch(`https://slack.com/api/${method}`, {
-      method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8', authorization: `Bearer ${this.deps.botToken}` }, body: JSON.stringify(body),
+      method: 'POST',
+      headers: { 'content-type': form ? 'application/x-www-form-urlencoded' : 'application/json; charset=utf-8', authorization: `Bearer ${this.deps.botToken}` },
+      body: form ? new URLSearchParams(Object.entries(body).map(([k, v]) => [k, String(v)])).toString() : JSON.stringify(body),
       signal: AbortSignal.timeout(SLACK_TIMEOUT_MS),
     });
     const j = (await res.json()) as { ok: boolean; error?: string } & Record<string, unknown>;
@@ -381,7 +534,8 @@ export class SlackProxy {
   }
 
   // ---- inverse used by revert() ----------------------------------------------------------------
-  async compensate(snap: SnapshotRow, db: Db = this.deps.pool): Promise<Record<string, unknown>> {
+  async compensate(snap: SnapshotRow, db: Db = this.deps.pool, opts: RestoreOptions = { onDrift: 'halt' }): Promise<Record<string, unknown>> {
+    if (snap.action_type === 'slack.edit_message') return this.restoreEdit(snap, db, opts);
     if (snap.action_type === 'slack.archive') return { type: 'noop', note: 'Channel archiving is always blocked; nothing was archived' };
     const before = (snap.before_state ?? {}) as { mode?: 'airlock' | 'direct' };
     const after = (snap.after_state ?? null) as { mode?: string; queueId?: string; channel?: string; channelId?: string; ts?: string; backend?: string } | null;

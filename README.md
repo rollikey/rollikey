@@ -57,7 +57,7 @@ npx tsx packages/sdk/examples/quickstart.ts # SDK -> MCP stdio -> engine
 
 ### MCP tools
 
-`rollikey_db_update`, `rollikey_db_delete`, `rollikey_stripe_refund`, `rollikey_stripe_authorize_hold`, `rollikey_stripe_capture_holds`, `rollikey_send_email`, S3/GitHub/Slack tools, `rollikey_revert`, `rollikey_get_run`. When the gate blocks a call, the tool returns `isError: true` with `status: "blocked"` and the reason.
+`rollikey_get_run`, `rollikey_revert`, `rollikey_db_insert`, `rollikey_db_update`, `rollikey_db_delete`, `rollikey_stripe_authorize_hold`, `rollikey_stripe_capture_holds`, `rollikey_stripe_refund`, `rollikey_s3_put_object`, `rollikey_s3_delete_objects`, `rollikey_github_create_item`, `rollikey_github_update_items`, `rollikey_slack_post`, `rollikey_slack_edit_message`, `rollikey_send_email`. When the gate blocks a call, the tool returns `isError: true` with `status: "blocked"` and the reason.
 
 ## Current v0.1.3 limits
 

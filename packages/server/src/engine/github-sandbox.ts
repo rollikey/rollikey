@@ -41,7 +41,7 @@ const issueJson = (r: any, repo: string) => ({
   milestone: r.milestone === null ? null : { number: r.milestone },
   updated_at: r.updated_at,
   html_url: `http://127.0.0.1/${repo}/${r.kind === 'pull' ? 'pull' : 'issues'}/${r.number}`,
-  ...(r.kind === 'pull' ? { base: { ref: r.base }, head: { ref: r.head }, pull_request: {} } : {}),
+  ...(r.kind === 'pull' ? { base: { ref: r.base }, head: { ref: r.head }, merged: r.merged === true, pull_request: {} } : {}),
 });
 
 export function createGitHubSandbox(pool: pg.Pool): Server {
@@ -100,6 +100,39 @@ export function createGitHubSandbox(pool: pg.Pool): Server {
         }
         void kind;
         return send(405, { message: 'Method Not Allowed' });
+      }
+      if ((g = /^pulls\/(\d+)\/merge$/.exec(rest)) && req.method === 'PUT') {
+        const { rows } = await pool.query(
+          `UPDATE sandbox_gh_items SET merged = true, state = 'closed', updated_at = now()
+            WHERE repo=$1 AND number=$2 AND kind = 'pull' AND state = 'open' AND NOT merged RETURNING number`, [repo, Number(g[1])]);
+        return rows[0] ? send(200, { merged: true, message: 'Pull Request successfully merged' }) : send(405, { message: 'Pull Request is not mergeable' });
+      }
+      if ((rest === 'issues' || rest === 'pulls') && req.method === 'POST') {
+        const kind = rest === 'pulls' ? 'pull' : 'issue';
+        const strings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
+        if (typeof body.title !== 'string' || body.title === '') return send(422, { message: 'Validation Failed' });
+        if ('body' in body && body.body !== null && typeof body.body !== 'string') return send(422, { message: 'Validation Failed' });
+        if (kind === 'issue' && (('labels' in body && !strings(body.labels)) || ('assignees' in body && !strings(body.assignees)))) return send(422, { message: 'Validation Failed' });
+        if (kind === 'pull') {
+          if (typeof body.head !== 'string' || typeof body.base !== 'string') return send(422, { message: 'Validation Failed' });
+          const head = body.head.includes(':') ? body.head.slice(body.head.indexOf(':') + 1) : body.head;
+          const { rows: refs } = await pool.query('SELECT name FROM sandbox_gh_branches WHERE repo=$1 AND name = ANY($2::text[])', [repo, [head, body.base]]);
+          if (head === body.base || refs.length !== 2) return send(422, { message: 'Validation Failed' });
+        }
+        for (let attempt = 0; attempt < 5; attempt++) {
+          try {
+            const { rows } = await pool.query(
+              `INSERT INTO sandbox_gh_items (repo, number, kind, title, body, labels, assignees, base, head)
+               SELECT $1, COALESCE(max(number), 0) + 1, $2, $3, $4, $5, $6, $7, $8 FROM sandbox_gh_items WHERE repo = $1
+               RETURNING *`,
+              [repo, kind, body.title, body.body ?? null, JSON.stringify(kind === 'issue' ? body.labels ?? [] : []),
+                JSON.stringify(kind === 'issue' ? body.assignees ?? [] : []), kind === 'pull' ? body.base : null, kind === 'pull' ? body.head : null]);
+            return send(201, issueJson(rows[0], repo));
+          } catch (err) {
+            if ((err as { code?: string }).code !== '23505') throw err;
+          }
+        }
+        return send(500, { message: 'Could not allocate an item number' });
       }
       if ((g = /^issues$/.exec(rest)) && req.method === 'GET') {
         const { rows } = await pool.query(`SELECT * FROM sandbox_gh_items WHERE repo=$1 ORDER BY number`, [repo]);

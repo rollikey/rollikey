@@ -1,14 +1,18 @@
 import { config as defaultConfig, type Config } from '../config.js';
 import { createInfra, type Infra } from '../infra.js';
 import { Airlock, type EmailRequest } from './airlock.js';
-import { GitHubProxy, type GitHubDeleteBranchesRequest, type GitHubUpdateRequest } from './github.js';
+import { GitHubProxy, type GitHubCreateItemRequest, type GitHubDeleteBranchesRequest, type GitHubUpdateRequest } from './github.js';
 import { ensureGitHubSandbox } from './github-sandbox.js';
 import { S3Proxy, type S3AclRequest, type S3DeleteRequest, type S3PutRequest } from './s3.js';
-import { SlackProxy, type SlackArchiveRequest, type SlackPostRequest } from './slack.js';
-import { type SnapshotRow } from './ledger.js';
-import { PostgresProxy, TableCatalog, type DeleteRequest, type UpdateRequest } from './postgres.js';
+import { SlackProxy, type SlackArchiveRequest, type SlackEditRequest, type SlackPostRequest } from './slack.js';
+import { type SnapshotRow, type SnapshotStatus } from './ledger.js';
+import { PostgresProxy, TableCatalog, type DeleteRequest, type InsertRequest, type UpdateRequest } from './postgres.js';
 import { revertRun, type RevertOptions } from './revert.js';
 import { StripeProxy, type AuthorizeHoldRequest, type RefundRequest } from './stripe.js';
+
+export type AirlockStatus = 'held' | 'releasing' | 'released' | 'cancelled' | 'failed';
+/** Optional narrowing of getRun(): stepStatus filters snapshots, airlockStatus filters emails and Slack posts. */
+export interface RunFilters { stepStatus?: SnapshotStatus; airlockStatus?: AirlockStatus }
 
 export interface RollikeyOptions {
   infra?: Infra;
@@ -87,22 +91,34 @@ export function createRollikey(opts: RollikeyOptions = {}) {
     updateIssues: async (req: GitHubUpdateRequest) => (await ensureGitHub(), github.updateItems('issue', req)),
     updatePulls: async (req: GitHubUpdateRequest) => (await ensureGitHub(), github.updateItems('pull', req)),
     deleteBranches: async (req: GitHubDeleteBranchesRequest) => (await ensureGitHub(), github.deleteBranches(req)),
+    githubCreateItem: async (req: GitHubCreateItemRequest) => (await ensureGitHub(), github.createItem(req)),
     slackPost: (req: SlackPostRequest) => slack.post(req),
+    slackEditMessage: (req: SlackEditRequest) => slack.editMessage(req),
     slackArchive: (req: SlackArchiveRequest) => slack.archiveChannel(req),
     infra,
     updateRows: (req: UpdateRequest) => postgres.update(req),
     deleteRows: (req: DeleteRequest) => postgres.delete(req),
+    dbInsert: (req: InsertRequest) => postgres.insert(req),
+    moneyInserted: (rows: readonly Record<string, unknown>[]) => postgres.moneyInserted(rows),
     refund: (req: RefundRequest) => stripe.refund(req),
     authorizeHold: (req: AuthorizeHoldRequest) => stripe.authorizeHold(req),
-    captureHolds: (runId: string) => stripe.captureHolds({ runId }),
+    captureHolds: (runId: string, opts: { paymentIntentIds?: string[] } = {}) =>
+      stripe.captureHolds({ runId, ...(opts.paymentIntentIds ? { paymentIntentIds: opts.paymentIntentIds } : {}) }),
     sendEmail: (req: EmailRequest) => airlock.enqueue(req),
     revert: (runId: string, opts: RevertOptions = {}) => revertRun({ pool: infra.pool, airlock, postgres, stripe, s3, github, slack, prepare }, runId, opts),
-    async getRun(runId: string) {
+    async getRun(runId: string, filters: RunFilters = {}) {
       const { rows } = await infra.pool.query<SnapshotRow>(
         'SELECT * FROM rollikey_snapshots WHERE run_id = $1 ORDER BY seq',
         [runId],
       );
-      return { runId, snapshots: rows, emails: await airlock.listRun(runId), slack: await slack.listRun(runId) };
+      const { stepStatus, airlockStatus } = filters;
+      const queued = <T extends { status: string }>(list: T[]) => (airlockStatus ? list.filter((m) => m.status === airlockStatus) : list);
+      return {
+        runId,
+        snapshots: stepStatus ? rows.filter((s) => s.status === stepStatus) : rows,
+        emails: queued(await airlock.listRun(runId)),
+        slack: queued(await slack.listRun(runId)),
+      };
     },
     airlock,
     /** One worker drives both airlocks (email + Slack). */

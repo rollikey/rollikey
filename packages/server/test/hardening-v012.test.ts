@@ -391,7 +391,7 @@ describe('(f) GitHub PATCH receipt, S3 metadata drift and SDK / MCP polish', () 
     const client = await RollikeyClient.connect(clientSide as never);
     try {
       const tools = await client.tools();
-      assert.equal(tools.length, 16);
+      assert.equal(tools.length, 15);
       assert.ok(!JSON.stringify(tools).includes('"runId"'), 'no runId anywhere in any schema');
 
       const run = client.run(rid('capmail'));

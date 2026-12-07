@@ -137,6 +137,14 @@ function simulateConnector(s: SnapshotRow, phase: 'forward' | 'revert'): { lines
     });
     return { lines: [`${fwd ? 'apply patch to' : 'restore'} ${items.length} ${before.kind === 'pull' ? 'pull request(s)' : 'issue(s)'} in ${before.repo}`], rows };
   }
+  if (s.action_type === 'github.create_item') {
+    const after = (s.after_state ?? {}) as Anyobj;
+    const what = `${req.kind === 'pull' ? 'pull request' : 'issue'} "${req.title}" in ${before.repo}`;
+    return { lines: [fwd ? `create ${what}` : `close ${req.kind === 'pull' ? 'pull request' : 'issue'} #${after.number ?? '?'} (GitHub cannot delete it)`] };
+  }
+  if (s.action_type === 'slack.edit_message') {
+    return { lines: [fwd ? `edit message ${req.ts} in #${before.channel}` : `restore the saved text of message ${before.ts} in #${before.channel}`] };
+  }
   if (s.action_type === 'slack.post') {
     const after = (s.after_state ?? {}) as Anyobj;
     return { lines: [fwd
@@ -186,11 +194,25 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
 
   const catalog = new TableCatalog(pool, config.protectedTablePrefixes);
   const pgSnaps = snaps.filter((s) => s.action_type.startsWith('pg.') && s.status !== 'blocked' && s.status !== 'failed' && Array.isArray(s.before_state));
+  const insertedRows = (s: SnapshotRow): Row[] => ((s.after_state as { rows?: Row[] } | null)?.rows ?? []);
+  const insertSnaps = snaps.filter((s) => s.action_type === 'db.insert' && s.status !== 'blocked' && s.status !== 'failed' && insertedRows(s).length > 0);
   const idsByTable = new Map<string, unknown[]>();
   for (const s of pgSnaps) {
     const ids = idsByTable.get(s.target) ?? [];
     for (const r of s.before_state as Row[]) ids.push(r.id);
     idsByTable.set(s.target, ids);
+  }
+  for (const s of insertSnaps) {
+    const ids = idsByTable.get(s.target) ?? [];
+    for (const r of insertedRows(s)) ids.push(r.id);
+    idsByTable.set(s.target, ids);
+  }
+  /** Rows the run itself inserted: absent in the pristine state, so never seeded and gone again after the revert. */
+  const createdInRun = new Map<string, Set<string>>();
+  for (const s of insertSnaps) {
+    const set = createdInRun.get(s.target) ?? new Set<string>();
+    for (const r of insertedRows(s)) set.add(String(r.id));
+    createdInRun.set(s.target, set);
   }
   const fpBefore = await fingerprint(pool, idsByTable);
 
@@ -243,7 +265,7 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
     for (const s of pgSnaps) {
       for (const row of s.before_state as Row[]) {
         const seen = initial.get(s.target)!;
-        if (seen.has(String(row.id))) continue;
+        if (seen.has(String(row.id)) || createdInRun.get(s.target)?.has(String(row.id))) continue;
         seen.set(String(row.id), row);
         await insertRow(s.target, row);
       }
@@ -385,6 +407,28 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
         });
         continue;
       }
+      if (s.action_type === 'db.insert') {
+        const rows = insertedRows(s);
+        if (rows.length === 0) { forward.push({ ...base, outcome: 'skipped_no_state' }); continue; }
+        await client.query('SAVEPOINT step');
+        try {
+          for (const row of rows) await insertRow(s.target, row);
+          await stepBoundary();
+          const now = await readRows(s.target, rows.map((r) => r.id));
+          forward.push({
+            ...base,
+            outcome: 'simulated',
+            rows: rows.slice(0, MAX_ROWS_SHOWN).map((r) => ({ id: r.id, before: null, after: now.get(String(r.id)) ?? null, changed: diffRow(null, now.get(String(r.id)) ?? null) })),
+            matchesLiveAfterState: rows.every((r) => stable(now.get(String(r.id))) === stable(r)),
+          });
+        } catch (err) {
+          await client.query('ROLLBACK TO SAVEPOINT step');
+          await stepBoundary();
+          forward.push({ ...base, outcome: 'shadow_error', error: (err as Error).message, note: 'This step would fail against the cloned state (e.g. a constraint violation).' });
+        }
+        await client.query('RELEASE SAVEPOINT step');
+        continue;
+      }
       if (!Array.isArray(s.before_state)) { forward.push({ ...base, outcome: 'skipped_no_state' }); continue; }
       const before = s.before_state as Row[];
       const ids = before.map((r) => r.id);
@@ -461,6 +505,24 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
           note: 'Would cancel the refund, or re-charge the customer off-session. Simulated only.',
           stripe: { chargeId: charge.id, refundedBeforeCents: charge.amount_refunded + amount, refundedAfterCents: charge.amount_refunded, amountCents: amount },
         });
+        continue;
+      }
+      if (s.action_type === 'db.insert') {
+        const ids = insertedRows(s).map((r) => r.id);
+        await client.query('SAVEPOINT rstep');
+        try {
+          await client.query(`DELETE FROM ${temp.get(s.target)} AS t WHERE t.id = ANY($1)`, [ids]);
+          await stepBoundary();
+          await client.query('RELEASE SAVEPOINT rstep');
+          revert.push({ ...base, outcome: 'simulated', note: `Removed ${ids.length} inserted row(s).` });
+        } catch (err) {
+          await client.query('ROLLBACK TO SAVEPOINT rstep');
+          await client.query('RELEASE SAVEPOINT rstep');
+          await stepBoundary();
+          revert.push({ ...base, outcome: 'shadow_error', error: (err as Error).message, note: 'The live revert would halt at this step (LIFO stops at the first failure).' });
+          identical = false;
+          break;
+        }
         continue;
       }
       if (!Array.isArray(s.before_state)) continue;
@@ -540,6 +602,10 @@ export async function shadowReplay(pool: pg.Pool, runId: string): Promise<Shadow
       for (const [id, orig] of originals) {
         if (stable(finalRows.get(id)) !== stable(orig)) identical = false;
       }
+    }
+    for (const s of insertSnaps) {
+      if (!appliedInShadow.has(s.seq)) continue;
+      if ((await readRows(s.target, insertedRows(s).map((r) => r.id))).size > 0) identical = false;
     }
   } finally {
     await client.query('ROLLBACK').catch(() => {});

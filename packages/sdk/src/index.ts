@@ -7,10 +7,10 @@ import { StdioClientTransport, type StdioServerParameters } from '@modelcontextp
 // ---------------------------------------------------------------------------
 
 export type ActionType =
-  | 'pg.update' | 'pg.delete' | 'stripe.refund' | 'stripe.authorize_hold'
+  | 'db.insert' | 'pg.update' | 'pg.delete' | 'stripe.refund' | 'stripe.authorize_hold'
   | 's3.put' | 's3.delete' | 's3.acl'
-  | 'github.issue_update' | 'github.pr_update' | 'github.branch_delete'
-  | 'slack.post' | 'slack.archive'
+  | 'github.create_item' | 'github.issue_update' | 'github.pr_update' | 'github.branch_delete'
+  | 'slack.post' | 'slack.edit_message' | 'slack.archive'
   /** Only ever 'blocked': an email refused by a per-run cap. */
   | 'email.send';
 
@@ -104,6 +104,13 @@ export interface RunInfo {
   emails: Record<string, unknown>[];
   slack: Record<string, unknown>[];
 }
+export type StepStatus = 'pending' | 'applied' | 'blocked' | 'failed' | 'reverting' | 'reverted' | 'revert_failed';
+export type AirlockStatus = 'held' | 'releasing' | 'released' | 'cancelled' | 'failed';
+/** Narrow inspect(): stepStatus filters snapshots, airlockStatus filters emails and Slack posts. */
+export interface RunFilters {
+  stepStatus?: StepStatus;
+  airlockStatus?: AirlockStatus;
+}
 
 export interface RefundInput {
   paymentIntentId?: string;
@@ -170,7 +177,21 @@ export interface GitHubResult {
   status: 'applied';
   runId: string; seq: number; snapshotId: string; repo: string; items: number; numbers?: number[]; branches?: string[]; amountCents: 0;
 }
+export type GitHubItemKind = 'issue' | 'pull';
+export type GitHubCreateInput = GitHubTarget & { title: string; body?: string; labels?: string[]; assignees?: string[] } & (
+  | { kind: 'issue'; head?: never; base?: never }
+  | { kind: 'pull'; head: string; base: string }
+);
+export interface GitHubCreateResult {
+  status: 'applied';
+  runId: string; seq: number; snapshotId: string; repo: string; kind: GitHubItemKind; number: number; state: 'open' | 'closed'; url?: string; amountCents: 0;
+}
 export interface SlackPostInput { channel: string; text: string; threadTs?: string }
+export interface SlackEditInput { channel: string; ts: string; text: string }
+export interface SlackEditResult {
+  status: 'applied';
+  runId: string; seq: number; snapshotId: string; channel: string; ts: string; backend: 'sink' | 'bot'; previousText: string; amountCents: 0;
+}
 export type SlackResult =
   | { status: 'held'; runId: string; seq: number; snapshotId: string; id: string; channel: string; releaseAt: string; reasons: string[]; amountCents: 0 }
   | { status: 'applied'; runId: string; seq: number; snapshotId: string; channel: string; ts: string; backend: 'sink' | 'bot' | 'webhook'; amountCents: 0 };
@@ -216,7 +237,7 @@ export class RollikeyClient {
   ) {}
 
   static async connect(transport: Transport, opts: RollikeyClientOptions = {}): Promise<RollikeyClient> {
-    const client = new Client({ name: 'rollikey-sdk', version: '0.1.3' });
+    const client = new Client({ name: 'rollikey-sdk', version: '0.2.0' });
     await client.connect(transport);
     return new RollikeyClient(client, { throwOnBlocked: opts.throwOnBlocked ?? true });
   }
@@ -331,6 +352,11 @@ export class RollikeyRun {
     }
   }
 
+  /** Insert rows; revert deletes exactly the rows this call created. */
+  insertRows(table: string, rows: Record<string, Scalar>[]) {
+    return this.call<AppliedMutation | BlockedAction>('rollikey_db_insert', { table, rows });
+  }
+
   updateRows(table: string, where: Where, set: Record<string, Scalar>) {
     return this.call<AppliedMutation | BlockedAction>('rollikey_db_update', { table, where, set });
   }
@@ -348,13 +374,13 @@ export class RollikeyRun {
     return this.call<AppliedHold | BlockedAction>('rollikey_stripe_authorize_hold', { ...input });
   }
 
-  /** Capture the run's holds once the multi-step run verified cleanly. */
-  captureHolds() {
-    return this.call<CaptureResult>('rollikey_stripe_capture_holds', {});
+  /** Capture the run's holds once the multi-step run verified cleanly: all of them, or only the given payment intents. */
+  captureHolds(paymentIntentIds?: string[]) {
+    return this.call<CaptureResult>('rollikey_stripe_capture_holds', paymentIntentIds ? { paymentIntentIds } : {});
   }
 
   sendEmail(input: EmailInput) {
-    return this.call<HeldEmail | BlockedAction>('rollikey_send_email', { ...input });
+    return this.call<HeldEmail | BlockedAction>('rollikey_send_email', { ...input, to: typeof input.to === 'string' ? [input.to] : input.to });
   }
 
   // ---- AWS S3 ----
@@ -364,17 +390,26 @@ export class RollikeyRun {
   s3DeleteObjects(input: S3DeleteInput) {
     return this.call<S3Result | BlockedAction>('rollikey_s3_delete_objects', { ...input });
   }
+  /** @deprecated Served by 0.1.x servers only: the tool is not part of the 0.2.0 MCP surface. */
   s3SetBucketAcl(acl: 'private' | 'public-read' | 'public-read-write' | 'authenticated-read', bucket?: string) {
     return this.call<S3Result | BlockedAction>('rollikey_s3_set_bucket_acl', { acl, ...(bucket ? { bucket } : {}) });
   }
 
   // ---- GitHub ----
+  /** Open one issue or pull request; revert closes it. */
+  githubCreateItem(input: GitHubCreateInput) {
+    return this.call<GitHubCreateResult | BlockedAction>('rollikey_github_create_item', { ...input });
+  }
+  githubUpdateItems(kind: GitHubItemKind, numbers: number[], patch: GitHubPatch, target: GitHubTarget = {}) {
+    return this.call<GitHubResult | BlockedAction>('rollikey_github_update_items', { ...target, kind, numbers, patch });
+  }
   githubUpdateIssues(numbers: number[], patch: GitHubPatch, target: GitHubTarget = {}) {
-    return this.call<GitHubResult | BlockedAction>('rollikey_github_update_issues', { ...target, numbers, patch });
+    return this.githubUpdateItems('issue', numbers, patch, target);
   }
   githubUpdatePulls(numbers: number[], patch: GitHubPatch, target: GitHubTarget = {}) {
-    return this.call<GitHubResult | BlockedAction>('rollikey_github_update_pulls', { ...target, numbers, patch });
+    return this.githubUpdateItems('pull', numbers, patch, target);
   }
+  /** @deprecated Served by 0.1.x servers only: the tool is not part of the 0.2.0 MCP surface. */
   githubDeleteBranches(branches: string[], target: GitHubTarget = {}) {
     return this.call<GitHubResult | BlockedAction>('rollikey_github_delete_branches', { ...target, branches });
   }
@@ -383,13 +418,18 @@ export class RollikeyRun {
   slackPost(input: SlackPostInput) {
     return this.call<SlackResult | BlockedAction>('rollikey_slack_post', { ...input });
   }
+  /** Replace the text of a message the bot already posted; revert restores the previous text. */
+  slackEditMessage(input: SlackEditInput) {
+    return this.call<SlackEditResult | BlockedAction>('rollikey_slack_edit_message', { ...input });
+  }
+  /** @deprecated Served by 0.1.x servers only: the tool is not part of the 0.2.0 MCP surface. */
   slackArchiveChannel(channel: string) {
     return this.call<BlockedAction>('rollikey_slack_archive_channel', { channel });
   }
 
   /** The five connectors grouped by system, e.g. `run.s3.put(...)`, `run.github.deleteBranches(...)`. */
   get postgres() {
-    return { update: this.updateRows.bind(this), delete: this.deleteRows.bind(this) };
+    return { insert: this.insertRows.bind(this), update: this.updateRows.bind(this), delete: this.deleteRows.bind(this) };
   }
   get stripe() {
     return { refund: this.refund.bind(this), authorizeHold: this.authorizeHold.bind(this), captureHolds: this.captureHolds.bind(this) };
@@ -398,10 +438,13 @@ export class RollikeyRun {
     return { put: this.s3PutObject.bind(this), delete: this.s3DeleteObjects.bind(this), setBucketAcl: this.s3SetBucketAcl.bind(this) };
   }
   get github() {
-    return { updateIssues: this.githubUpdateIssues.bind(this), updatePulls: this.githubUpdatePulls.bind(this), deleteBranches: this.githubDeleteBranches.bind(this) };
+    return {
+      createItem: this.githubCreateItem.bind(this), updateItems: this.githubUpdateItems.bind(this),
+      updateIssues: this.githubUpdateIssues.bind(this), updatePulls: this.githubUpdatePulls.bind(this), deleteBranches: this.githubDeleteBranches.bind(this),
+    };
   }
   get slack() {
-    return { post: this.slackPost.bind(this), archiveChannel: this.slackArchiveChannel.bind(this), email: this.sendEmail.bind(this) };
+    return { post: this.slackPost.bind(this), editMessage: this.slackEditMessage.bind(this), archiveChannel: this.slackArchiveChannel.bind(this), email: this.sendEmail.bind(this) };
   }
 
   /** Undo the run (LIFO). Default onDrift 'halt' stops for review on drift; { onDrift: 'overwrite' } restores anyway. */
@@ -412,7 +455,8 @@ export class RollikeyRun {
     });
   }
 
-  inspect() {
-    return this.call<RunInfo>('rollikey_get_run', {});
+  /** Read the run's audit record; filters narrow snapshots (stepStatus) or airlock messages (airlockStatus). */
+  inspect(filters: RunFilters = {}) {
+    return this.call<RunInfo>('rollikey_get_run', { ...filters });
   }
 }

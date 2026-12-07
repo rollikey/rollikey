@@ -1,10 +1,10 @@
 import type pg from 'pg';
 
 export type ActionType =
-  | 'pg.update' | 'pg.delete' | 'stripe.refund' | 'stripe.authorize_hold'
+  | 'pg.update' | 'pg.delete' | 'db.insert' | 'stripe.refund' | 'stripe.authorize_hold'
   | 's3.put' | 's3.delete' | 's3.acl'
-  | 'github.issue_update' | 'github.pr_update' | 'github.branch_delete'
-  | 'slack.post' | 'slack.archive'
+  | 'github.issue_update' | 'github.pr_update' | 'github.branch_delete' | 'github.create_item'
+  | 'slack.post' | 'slack.archive' | 'slack.edit_message'
   /** Only ever 'blocked': an airlock email refused by a per-run cap. */
   | 'email.send';
 export type SnapshotStatus = 'pending' | 'applied' | 'blocked' | 'failed' | 'reverting' | 'reverted' | 'revert_failed';
@@ -28,7 +28,7 @@ export interface SnapshotRow {
   block_reason: string | null;
   error: string | null;
   compensation: unknown | null;
-  /** pg.*: format_type() of every column when the snapshot was taken (null on older snapshots). */
+  /** pg.* / db.*: format_type() of every column when the snapshot was taken (null on older snapshots). */
   column_types?: Record<string, string> | null;
   created_at: Date;
   reverted_at: Date | null;
@@ -130,6 +130,9 @@ export async function insertSnapshot(client: pg.PoolClient | pg.Pool, s: NewSnap
   return rows[0]!;
 }
 
+/** Snapshots whose forward change and inverse both run in the local Postgres transaction. */
+export const isLocalDbAction = (actionType: string): boolean => actionType.startsWith('pg.') || actionType.startsWith('db.');
+
 export function assertRunId(runId: string): void {
   if (!RUN_ID_PATTERN.test(runId)) {
     throw new RollikeyError('invalid_run_id', `runId must match ${RUN_ID_PATTERN}`);
@@ -212,7 +215,7 @@ export async function completeAction(pool: pg.Pool, id: string, afterState: unkn
 
 export const REOPENED_BY_LATE_SIDE_EFFECT = 'reopened: a later step of this run changed the same state after revert started; re-run revert()';
 /** Connectors whose inverse restores a saved state (unlike Stripe / Slack compensations). */
-const stateBased = (col: string) => `(${col} LIKE 'pg.%' OR ${col} LIKE 's3.%' OR ${col} LIKE 'github.%')`;
+const stateBased = (col: string) => `(${col} LIKE 'pg.%' OR ${col} LIKE 'db.%' OR ${col} LIKE 's3.%' OR ${col} LIKE 'github.%')`;
 
 /**
  * CTE fragment run in the same statement that flips a state-based step (seq N, CTE "flipped") to

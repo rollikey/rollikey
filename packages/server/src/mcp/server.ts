@@ -2,12 +2,12 @@ import { McpServer, ResourceTemplate } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { emailRequestSchema } from '../engine/airlock.js';
 import type { Rollikey } from '../engine/index.js';
-import { RUN_ID_PATTERN, recordAction, type ActionType } from '../engine/ledger.js';
-import { deleteRequestSchema, filterSchema, scalarSchema, updateRequestSchema } from '../engine/postgres.js';
+import { RUN_ID_PATTERN, RollikeyError, recordAction, type ActionType } from '../engine/ledger.js';
+import { deleteRequestSchema, filterSchema, insertRequestSchema, scalarSchema, setSchema, updateRequestSchema } from '../engine/postgres.js';
 import { authorizeHoldSchema, captureHoldsSchema, refundRequestSchema } from '../engine/stripe.js';
-import { s3AclRequestSchema, s3DeleteRequestSchema, s3PutRequestSchema } from '../engine/s3.js';
-import { githubDeleteBranchesSchema, githubUpdateRequestSchema } from '../engine/github.js';
-import { slackArchiveSchema, slackPostSchema } from '../engine/slack.js';
+import { s3DeleteRequestSchema, s3PutRequestSchema } from '../engine/s3.js';
+import { githubCreateItemSchema, githubPatchSchema, githubUpdateRequestSchema } from '../engine/github.js';
+import { slackEditSchema, slackPostSchema } from '../engine/slack.js';
 
 const runIdDoc = 'Agent run / session id (letters, digits, . _ : -; max 128 chars). Every call recorded under it is inspected and reverted together. Replaced by the pinned run when the server pins one.';
 const runId = z.string().regex(RUN_ID_PATTERN).describe(runIdDoc);
@@ -43,9 +43,9 @@ const ts = (what: string) => z.string().describe(`${what} (ISO-8601 timestamp).`
 const tsOrNull = (what: string) => z.string().nullable().describe(`${what} (ISO-8601 timestamp), or null if it has not happened.`);
 
 const dbOutput = (rowsDoc: string, centsDoc: string) => z.object({
-  status: z.literal('applied').describe('The rows were changed and the snapshot committed in one transaction.'),
+  status: z.literal('applied').describe('The rows were written and the snapshot committed in one transaction.'),
   ...ledgerFields,
-  rowsAffected: z.number().int().describe('Number of rows the call changed.'),
+  rowsAffected: z.number().int().describe('Number of rows the call inserted, changed or deleted.'),
   amountCents: z.number().int().describe(centsDoc),
   rows: z.array(z.record(z.string(), z.unknown()).describe('One row: column name -> value.')).describe(rowsDoc),
 });
@@ -76,13 +76,34 @@ const captureOutput = z.object({
     amountCents: z.number().int().describe('Amount charged in the smallest currency unit.'),
     feeCents: z.number().int().describe('Application fee taken on this capture (0 outside hosted Connect mode).'),
   }).describe('One hold charged by this call.')).describe('Holds charged by this call.'),
-  skipped: z.array(z.string().describe('Payment intent id.')).describe('Payment intents already captured or no longer capturable; left untouched.'),
+  skipped: z.array(z.string().describe('Payment intent id.')).describe('Selected payment intents already captured or no longer capturable; left untouched.'),
   failed: z.array(z.object({
     snapshotId: z.string().describe('Ledger snapshot id of the hold.'),
     paymentIntentId: z.string().optional().describe('Payment intent id, when known.'),
     error: z.string().describe('Why this hold was not captured or not recorded.'),
   }).describe('One hold that failed.')).describe('Holds that failed; the others were still processed.'),
   totalFeeCents: z.number().int().describe('Sum of feeCents over captured.'),
+});
+
+const createItemOutput = z.object({
+  status: z.literal('applied').describe('GitHub created the item and its number was recorded.'),
+  ...ledgerFields,
+  repo: z.string().describe('Repository the item was created in, as owner/name.'),
+  kind: z.enum(['issue', 'pull']).describe('What was created.'),
+  number: z.number().int().describe('Number GitHub assigned; pass it in numbers to rollikey_github_update_items.'),
+  state: z.string().describe('State GitHub reported on creation, normally "open".'),
+  url: z.string().nullable().describe('Web URL of the item, or null if GitHub returned none.'),
+  amountCents: zeroCents,
+});
+
+const editOutput = z.object({
+  status: z.literal('applied').describe('The message text was replaced after the previous text was saved.'),
+  ...ledgerFields,
+  channel: z.string().describe('Channel name without the leading "#".'),
+  ts: z.string().describe('Slack ts of the edited message (unchanged by an edit).'),
+  backend: z.enum(['sink', 'bot']).describe('Backend the message lives on: the Slack bot or the local sink.'),
+  previousText: z.string().describe('Text the message had before this edit; what rollikey_revert restores.'),
+  amountCents: zeroCents,
 });
 
 const emailOutput = z.object({
@@ -96,18 +117,18 @@ const s3Output = (extra: Record<string, z.ZodType> = {}) => z.object({
   status: z.literal('applied').describe('The S3 change was made after its prior state was snapshotted.'),
   ...ledgerFields,
   bucket: z.string().describe('Bucket the call acted on (the server default when bucket was omitted).'),
-  objects: z.number().int().describe('Number of objects written or deleted (0 for an ACL change).'),
-  keys: z.array(z.string().describe('Object key.')).describe('Keys written or deleted (empty for an ACL change).'),
+  objects: z.number().int().describe('Number of objects written or deleted.'),
+  keys: z.array(z.string().describe('Object key.')).describe('Keys written or deleted.'),
   amountCents: zeroCents,
   ...extra,
 });
 
-const githubOutput = (listKey: 'numbers' | 'branches', listDoc: z.ZodType) => z.object({
+const updateItemsOutput = z.object({
   status: z.literal('applied').describe('Every listed item was changed after its prior state was snapshotted.'),
   ...ledgerFields,
   repo: z.string().describe('Repository acted on, as owner/name.'),
   items: z.number().int().describe('Number of items changed.'),
-  [listKey]: listDoc,
+  numbers: z.array(z.number().int().describe('Issue or pull request number.')).describe('Numbers of the items that were changed.'),
   amountCents: zeroCents,
 });
 
@@ -121,13 +142,6 @@ const slackOutput = z.object({
   reasons: z.array(z.string().describe('One routing reason.')).optional().describe('Why the post was held; present when status is "held".'),
   ts: z.string().optional().describe('Slack message ts; present when status is "applied".'),
   backend: z.enum(['sink', 'bot', 'webhook']).optional().describe('Delivery backend that posted the message; present when status is "applied".'),
-});
-
-const archiveOutput = z.object({
-  status: z.literal('blocked').describe('Always "blocked": the archive was refused and only recorded.'),
-  ...ledgerFields,
-  reason: z.string().describe('Why the archive was refused.'),
-  amountCents: zeroCents,
 });
 
 const cancelReport = (what: string) => z.object({
@@ -147,13 +161,13 @@ const revertOutput = z.object({
   steps: z.array(z.object({
     seq: z.number().int().describe('Ledger seq of the step.'),
     snapshotId: z.string().describe('Ledger snapshot id; pass it in skipStepIds to skip a revert_failed step.'),
-    actionType: z.string().describe('Recorded action, e.g. pg.update or s3.put.'),
+    actionType: z.string().describe('Recorded action, e.g. db.insert, pg.update or s3.put.'),
     target: z.string().describe('Table, object, repository, channel or Stripe id the step acted on.'),
     status: z.enum(['reverted', 'revert_failed', 'skipped']).describe('Outcome of this step in this revert.'),
     compensation: z.record(z.string(), z.unknown()).optional().describe('What the inverse did (or the operator skip note).'),
     error: z.string().optional().describe('Why the step could not be reverted.'),
-    code: z.string().optional().describe('Error code, e.g. row_drift, object_drift, item_drift, in_flight or run_busy.'),
-    drifted: z.array(z.unknown().describe('Row id, object key, item number or branch name.')).optional().describe('Targets whose live state changed after the agent.'),
+    code: z.string().optional().describe('Error code, e.g. row_drift, object_drift, item_drift, message_drift, pull_merged, in_flight or run_busy.'),
+    drifted: z.array(z.unknown().describe('Row id, object key, item number or message ts.')).optional().describe('Targets whose live state changed after the agent.'),
   }).describe('One step processed by this revert.')).describe('Steps processed by this revert, newest first.'),
   remaining: z.array(z.number().int().describe('Ledger seq.')).describe('Seqs still not reverted, newest first; empty when complete.'),
   skipped: z.array(z.string().describe('Snapshot id.')).describe('revert_failed steps skipped via skipStepIds; their side effect was not undone.'),
@@ -166,16 +180,18 @@ const revertOutput = z.object({
   }).describe('One side effect that cannot be recalled.')).describe('Side effects that cannot be recalled, e.g. a Slack post already sent via incoming webhook.'),
 });
 
-const queueStatus = z.enum(['held', 'releasing', 'released', 'cancelled', 'failed']).describe('Airlock state of the message.');
+const stepStatuses = ['pending', 'applied', 'blocked', 'failed', 'reverting', 'reverted', 'revert_failed'] as const;
+const airlockStatuses = ['held', 'releasing', 'released', 'cancelled', 'failed'] as const;
+const queueStatus = z.enum(airlockStatuses).describe('Airlock state of the message.');
 const runOutput = z.object({
   runId: z.string().describe('Run that was read (the pinned run when the server pins one).'),
   snapshots: z.array(z.looseObject({
     id: z.string().describe('Snapshot id.'),
     run_id: z.string().describe('Run id.'),
     seq: z.number().int().describe('Sequence number within the run.'),
-    action_type: z.string().describe('Recorded action, e.g. pg.update, stripe.refund or slack.archive.'),
+    action_type: z.string().describe('Recorded action, e.g. db.insert, pg.update, stripe.refund or slack.edit_message.'),
     target: z.string().describe('Table, object, repository, channel or Stripe id acted on.'),
-    status: z.enum(['pending', 'applied', 'blocked', 'failed', 'reverting', 'reverted', 'revert_failed']).describe('Ledger state of the call.'),
+    status: z.enum(stepStatuses).describe('Ledger state of the call.'),
     request: z.unknown().describe('Arguments of the call as recorded.'),
     before_state: z.unknown().describe('State captured before the call; what revert restores.'),
     after_state: z.unknown().describe('State after the call (receipt), or null.'),
@@ -184,10 +200,10 @@ const runOutput = z.object({
     block_reason: z.string().nullable().describe('Why a gate refused the call, or null.'),
     error: z.string().nullable().describe('Last error recorded for the call, or null.'),
     compensation: z.unknown().describe('What revert did (or why it halted, with drifted targets), or null.'),
-    column_types: z.record(z.string(), z.string().describe('Postgres type.')).nullable().optional().describe('Postgres column types at snapshot time (pg.* only), or null.'),
+    column_types: z.record(z.string(), z.string().describe('Postgres type.')).nullable().optional().describe('Postgres column types at snapshot time (pg.* and db.* only), or null.'),
     created_at: ts('When the call was recorded'),
     reverted_at: tsOrNull('When the call was reverted'),
-  }).describe('One recorded call.')).describe('Every recorded call, blocked ones included, in ascending seq.'),
+  }).describe('One recorded call.')).describe('Recorded calls in ascending seq, blocked ones included; only those matching stepStatus when it was passed.'),
   emails: z.array(z.looseObject({
     id: z.string().describe('Airlock queue id.'),
     run_id: z.string().describe('Run id.'),
@@ -205,7 +221,7 @@ const runOutput = z.object({
     released_at: tsOrNull('When the email was delivered'),
     cancelled_at: tsOrNull('When the email was cancelled'),
     releasing_at: tsOrNull('When the worker claimed the email').optional(),
-  }).describe('One queued email.')).describe('Airlock emails of the run, oldest first.'),
+  }).describe('One queued email.')).describe('Airlock emails of the run, oldest first; only those matching airlockStatus when it was passed.'),
   slack: z.array(z.looseObject({
     id: z.string().describe('Airlock queue id.'),
     run_id: z.string().describe('Run id.'),
@@ -224,7 +240,7 @@ const runOutput = z.object({
     released_at: tsOrNull('When the post was delivered'),
     cancelled_at: tsOrNull('When the post was cancelled'),
     releasing_at: tsOrNull('When the worker claimed the post').optional(),
-  }).describe('One held Slack post.')).describe('Airlock Slack posts of the run, oldest first; direct posts appear only as slack.post snapshots.'),
+  }).describe('One held Slack post.')).describe('Airlock Slack posts of the run, oldest first, filtered by airlockStatus when passed; direct posts appear only as slack.post snapshots.'),
 });
 
 type ToolResult = {
@@ -284,21 +300,15 @@ export function mcpGuardsFromEnv(env: NodeJS.ProcessEnv = process.env): McpGuard
 /** Ledger statuses whose size still counts against a run cap (reverted / failed / blocked do not). */
 const LIVE_STATUSES = `('applied', 'pending', 'reverting', 'revert_failed')`;
 
-/** Size of one call that is known before it runs: requested cents and number of items named. */
-function estimate(args: Record<string, unknown>): { cents: number; items: number } {
-  const cents = typeof args.amountCents === 'number' ? args.amountCents : 0;
-  const list = [args.numbers, args.keys, args.branches].find(Array.isArray) as unknown[] | undefined;
-  return { cents, items: list ? list.length : 1 };
-}
-
 function serverInstructions(hold: number, operatorTools: boolean): string {
   const settle = operatorTools
-    ? `If the run is correct, settle its Stripe holds with rollikey_stripe_capture_holds; if not, call rollikey_revert, which fences the run, cancels emails and Slack posts still held in the ${hold}s airlock, and unwinds applied steps in strict LIFO order.`
+    ? `If the run is correct, settle its Stripe holds with rollikey_stripe_capture_holds (all of them, or a paymentIntentIds subset); if not, call rollikey_revert, which fences the run, cancels emails and Slack posts still held in the ${hold}s airlock, and unwinds applied steps in strict LIFO order.`
     : `Settling holds (capture) and reverting (fence the run, cancel messages still held in the ${hold}s airlock, unwind applied steps in strict LIFO order) are operator actions not exposed to this client.`;
   return [
-    'Rollikey gates, snapshots and can revert every side effect an agent makes through its rollikey_* tools.',
+    'Rollikey gates, snapshots and can revert every write an agent makes through its rollikey_* tools: Postgres rows (insert, update, delete), Stripe holds and refunds, S3 objects (put, delete), GitHub issues and pull requests (create, update), Slack messages (post, edit) and email.',
+    'It proxies writes only; read live data through each system\'s own tools.',
     'Use one runId per task and pass it to every mutating call, so the calls are inspected and reverted together.',
-    'Inspect a run read-only with rollikey_get_run (or the resource rollikey://runs/{runId}) before settling it.',
+    'Inspect a run read-only with rollikey_get_run (or the resource rollikey://runs/{runId}) before settling it; its stepStatus and airlockStatus filters narrow the record.',
     settle,
     'A result with isError: true and status "blocked" means a gate refused the call and nothing executed; code "run_fenced" means the run was reverted (start a new runId); "run_busy" means retry shortly.',
   ].join(' ');
@@ -308,13 +318,20 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
   const hold = sp.config.airlock.holdSeconds;
   const operatorTools = !guards.hideOperatorTools;
   const server = new McpServer(
-    { name: 'rollikey', version: '0.1.3' },
+    { name: 'rollikey', version: '0.2.0' },
     { capabilities: { tools: {}, prompts: {}, resources: {} }, instructions: serverInstructions(hold, operatorTools) },
   );
   const { maxRows, maxAmountCents } = sp.config.gate;
 
   /** Pin the run when configured: the caller's runId is overwritten. */
   const withRun = <A extends { runId: string }>(args: A): A => (guards.pinnedRunId ? { ...args, runId: guards.pinnedRunId } : args);
+  /** Size of one call that is known before it runs: requested cents and number of items named. */
+  const estimate = (args: Record<string, unknown>): { cents: number; items: number } => {
+    const rows = Array.isArray(args.rows) ? (args.rows as Record<string, unknown>[]) : null;
+    const cents = typeof args.amountCents === 'number' ? args.amountCents : rows ? sp.moneyInserted(rows) : 0;
+    const list = rows ?? ([args.numbers, args.keys].find(Array.isArray) as unknown[] | undefined);
+    return { cents, items: list ? list.length : 1 };
+  };
   /** Remaining refundable cents of the refund target, the amount a refund without amountCents will move. */
   const refundableCents = async (args: Record<string, unknown>): Promise<number> => {
     const stripe = sp.infra.stripe;
@@ -359,29 +376,98 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     });
     return { status: 'blocked', runId: args.runId, seq: snap.seq, snapshotId: snap.id, rowsMatched: next.items, amountCents: next.cents, reason };
   };
-  /** Mutating tool body: pinned run + run caps, then the engine call. */
-  const mutate = <A extends { runId: string }>(actionType: ActionType, fn: (a: A) => Promise<unknown>) => (args: A) =>
+  /** Mutating tool body: pinned run, argument checks the schema cannot express, run caps, then the engine call. */
+  const mutate = <A extends { runId: string }>(actionType: ActionType | ((a: A) => ActionType), fn: (a: A) => Promise<unknown>, check?: (a: A) => void) => (args: A) =>
     guard(async () => {
       const a = withRun(args);
-      return (await capped(actionType, a as A & Record<string, unknown>)) ?? fn(a);
+      check?.(a);
+      const type = typeof actionType === 'function' ? actionType(a) : actionType;
+      return (await capped(type, a as A & Record<string, unknown>)) ?? fn(a);
     });
   const bulk = sp.config.gate.maxBulkItems;
   const maxDollars = `$${(maxAmountCents / 100).toLocaleString('en-US')}`;
-  const blocked = 'nothing executes and the result is isError: true with status "blocked" and a reason (the refusal is still recorded in the run ledger)';
-  const gateNote = `Pre-flight blast-radius gate: if one call would affect more than ${maxRows} rows or move more than ${maxDollars}, ${blocked}. Configured per-run dollar / item caps block the same way.`;
-  const bulkNote = (what: string) => `Pre-flight bulk gate: if one call names more than ${bulk} ${what}, ${blocked}. Configured per-run item caps block the same way.`;
-  const errNote = 'Failures return isError: true with status "error" and a code; "run_fenced" means rollikey_revert already fenced this run (start a new runId), "run_busy" means another call holds the run lock (retry shortly).';
-  const whereNote = `Multi-key where conditions combine with AND, and where: {} matches the whole table, so it trips the gate on any table with more than ${maxRows} rows.`;
-  const failCodes = 'Other failures return isError: true with status "error" and a code: "run_fenced" means the run was reverted (start a new runId), "run_busy" means the run lock is held (retry shortly).';
+  const codes = 'Error codes: "run_fenced" (the run was reverted; start a new runId), "run_busy" (retry shortly).';
+  const blocked = (what: string) => `returns isError: true with status "blocked" before anything is ${what}, and the refusal is logged in the run ledger`;
+  const whereNote = `where conditions combine with AND, and {} matches the whole table, which trips the gate on any table with more than ${maxRows} rows.`;
+  const tableNote = 'Protected tables and tables without a single-column "id" primary key are refused.';
+  const tableDoc = 'Unquoted name of an ordinary table in the public schema.';
+
+  server.registerTool(
+    'rollikey_get_run',
+    {
+      title: 'Read the audit record of one run',
+      description:
+        `Read the audit ledger of one run without changing anything: every recorded call with its request, before / after state and status, plus the run's airlock emails and Slack posts. Use it to verify a run before rollikey_stripe_capture_holds, to see why a call was blocked, or to check what rollikey_revert undid; use rollikey_revert instead to undo the run. It reads Rollikey's own ledger only: Rollikey proxies writes, so read live Postgres, Stripe, S3, GitHub or Slack data through those systems' own tools.\n\n` +
+        'stepStatus keeps only the snapshots in that ledger state, and airlockStatus keeps only the emails and Slack posts in that queue state; each filter narrows its own lists and leaves the others whole, and omitting both returns the entire run: {"runId": "task-42", "stepStatus": "blocked"} lists only the gate refusals of that run. The response is unpaginated and bounded to this one run. An unrecorded runId returns empty arrays, not an error, and a run pinned by the server overrides runId.',
+      inputSchema: z.object({
+        runId,
+        stepStatus: z.enum(stepStatuses).optional()
+          .describe('Return only snapshots in this ledger state, e.g. "blocked" for gate refusals or "revert_failed" for steps a revert halted on. Omit for every snapshot.'),
+        airlockStatus: z.enum(airlockStatuses).optional()
+          .describe('Return only airlock emails and Slack posts in this queue state, e.g. "held" for messages rollikey_revert can still cancel. Omit for every message.'),
+      }),
+      outputSchema: runOutput,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    (args) => guard(() => {
+      const { runId: id, stepStatus, airlockStatus } = withRun(args);
+      return sp.getRun(id, { ...(stepStatus ? { stepStatus } : {}), ...(airlockStatus ? { airlockStatus } : {}) });
+    }),
+  );
+
+  if (operatorTools) server.registerTool(
+    'rollikey_revert',
+    {
+      title: 'Revert every step of a run (LIFO)',
+      description:
+        'Undo a whole run: fence it, cancel its emails and Slack posts still held in the airlock, then reverse every applied step in strict last-in-first-out order. Operator tool. Use rollikey_get_run instead to inspect a run without changing it, and rollikey_stripe_capture_holds to settle a run that is correct.\n\n' +
+        'Each step gets its own inverse: rows, refunds, holds, S3 objects, GitHub items and Slack messages go back to their saved state, and created GitHub items are closed. LIFO halts at the first step it cannot undo and leaves older steps untouched: a target changed after the agent, a merged pull request, a failed compensation, or a call still in flight (code in_flight). Calling again resumes: onDrift "overwrite" restores drifted targets anyway, and skipStepIds passes over single acknowledged revert_failed steps. Delivered emails and webhook Slack posts cannot be recalled. Afterwards every call in the run fails with code "run_fenced".',
+      inputSchema: z.object({
+        runId,
+        onDrift: z.enum(['halt', 'overwrite']).optional().describe('When live state changed after the agent: "halt" (default) stops for review; "overwrite" restores anyway.'),
+        skipStepIds: z.array(z.string().regex(/^\d{1,19}$/).describe('Snapshot id.')).max(500).optional()
+          .describe('Operator only: snapshot ids of acknowledged revert_failed steps to skip so LIFO can continue past them. Their side effect stays in place.'),
+      }),
+      outputSchema: revertOutput,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    (args) =>
+      guard(async () => {
+        const { runId: id, onDrift, skipStepIds } = withRun(args);
+        const report = await sp.revert(id, { ...(onDrift ? { onDrift } : {}), ...(skipStepIds?.length ? { skipStepIds } : {}) });
+        return { status: report.complete ? 'reverted' : 'partial', ...report };
+      }),
+  );
+
+  server.registerTool(
+    'rollikey_db_insert',
+    {
+      title: 'Insert Postgres rows (gated, revert deletes them)',
+      description:
+        `Insert new rows into one Postgres table, recording each stored row so rollikey_revert can delete exactly those rows. Use rollikey_db_update instead to change rows that already exist, and rollikey_db_delete to remove them.\n\n` +
+        `Entries of rows may name different columns; omitted columns take the table default, and "id" can be left out when the table generates it. All rows are written in one transaction, so a constraint violation inserts none. ${tableNote} More than ${maxRows} rows in one call, more than ${maxDollars} summed over the configured money columns, or a configured per-run dollar / item cap ${blocked('written')}. rollikey_revert halts with code row_drift if an inserted row was edited afterwards, unless onDrift is "overwrite". ${codes}`,
+      inputSchema: documented(insertRequestSchema, {
+        runId,
+        table: tableDoc,
+        rows: z.array(setSchema.describe('One row: column name -> scalar value (string, number, boolean or null).')).min(1).max(1000)
+          .describe(`Rows to insert, at least one. More than ${maxRows} in one call is blocked by the gate, so split larger loads across calls.`),
+      }),
+      outputSchema: dbOutput('Inserted rows as Postgres stored them, with defaults and generated values filled in.', 'Value the new rows hold in the configured money columns, in cents.'),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    mutate('db.insert', (args) => sp.dbInsert(args)),
+  );
 
   server.registerTool(
     'rollikey_db_update',
     {
-      title: 'Update rows (gated + snapshotted)',
-      description: `Change column values on existing rows of one Postgres table, snapshotting every matched row first so rollikey_revert can restore it exactly. Use rollikey_db_update when the rows should keep existing with new values; use rollikey_db_delete instead when they should be removed. ${whereNote} set rejects "id" and generated columns, and the change it makes across the configured money columns is computed as amountCents before the dollar gate runs. Protected tables and tables without a single-column "id" primary key are refused. ${gateNote} ${errNote}`,
+      title: 'Update Postgres rows (gated + snapshotted)',
+      description:
+        `Change column values on existing rows of one Postgres table, snapshotting every matched row first so rollikey_revert can restore it exactly. Use rollikey_db_insert instead to add rows, and rollikey_db_delete to remove them.\n\n` +
+        `${whereNote} Matching more than ${maxRows} rows, changing the configured money columns by more than ${maxDollars} in total, writing a column that a cascading foreign key references, or a configured per-run dollar / item cap ${blocked('written')}. ${tableNote} rollikey_revert restores only the columns named in set, and halts with code row_drift if one of them was changed again afterwards, unless onDrift is "overwrite". ${codes}`,
       inputSchema: documented(updateRequestSchema, {
         runId,
-        table: 'Unquoted table name in the configured schema.',
+        table: tableDoc,
         where: whereDoc,
         set: 'Columns to write: column name -> new scalar value. At least one column; "id" and generated columns are rejected.',
       }),
@@ -394,11 +480,13 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
   server.registerTool(
     'rollikey_db_delete',
     {
-      title: 'Delete rows (gated + snapshotted)',
-      description: `Remove rows from one Postgres table, snapshotting every deleted row in full so rollikey_revert can re-insert it. Use rollikey_db_delete when the rows should disappear; use rollikey_db_update instead to change values or soft-delete via a status column. ${whereNote} The value held in configured money columns of the deleted rows counts as amountCents for the dollar gate. Protected tables and tables without a single-column "id" primary key are refused. ${gateNote} ${errNote}`,
+      title: 'Delete Postgres rows (gated + snapshotted)',
+      description:
+        `Remove rows from one Postgres table, snapshotting each deleted row in full so rollikey_revert can re-insert it. Use rollikey_db_update instead to change values or soft-delete through a status column, and rollikey_db_insert to add rows.\n\n` +
+        `${whereNote} Matching more than ${maxRows} rows, removing more than ${maxDollars} held in the configured money columns, deleting from a table that an ON DELETE CASCADE / SET NULL foreign key references, or a configured per-run dollar / item cap ${blocked('deleted')}. ${tableNote} rollikey_revert re-inserts the saved rows with their original ids, and halts with code row_drift if a row with the same id was created again in the meantime, unless onDrift is "overwrite". ${codes}`,
       inputSchema: documented(deleteRequestSchema, {
         runId,
-        table: 'Unquoted table name in the configured schema.',
+        table: tableDoc,
         where: whereDoc,
       }),
       outputSchema: dbOutput('Deleted rows in full, as they were before the call.', 'Value held in the configured money columns of the deleted rows, in cents.'),
@@ -408,30 +496,12 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
   );
 
   server.registerTool(
-    'rollikey_stripe_refund',
-    {
-      title: 'Refund a Stripe payment (gated + snapshotted)',
-      description: `Return already-captured money on one Stripe payment intent or charge (test mode only). Use rollikey_stripe_refund for funds that were actually charged; use rollikey_stripe_authorize_hold instead to reserve new funds without charging, and rollikey_stripe_capture_holds to charge holds this run authorized. paymentIntentId and chargeId are mutually exclusive; omitting amountCents resolves the remaining unrefunded balance first, and that resolved amount is what the ${maxDollars} per-call gate and the per-run dollar cap test. Stripe refunds cannot be undone, so rollikey_revert cancels the refund if still possible, otherwise re-charges the same amount (net-zero). ${gateNote} Status "pending" means the Stripe outcome is unknown and rollikey_revert will reconcile it. ${errNote}`,
-      inputSchema: documented(refundRequestSchema, {
-        runId: runIdDoc,
-        paymentIntentId: 'Payment intent to refund (pi_...). Provide exactly one of paymentIntentId or chargeId.',
-        chargeId: 'Charge to refund (ch_...). Provide exactly one of paymentIntentId or chargeId.',
-        amountCents: 'Amount to refund in the smallest currency unit. Omit for the full remaining refundable amount.',
-        reason: 'Stripe refund reason recorded on the refund.',
-      }),
-      outputSchema: refundOutput,
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    },
-    mutate('stripe.refund', (args) => sp.refund(args)),
-  );
-
-  server.registerTool(
     'rollikey_stripe_authorize_hold',
     {
       title: 'Authorize a Stripe payment hold (manual capture, revertable)',
-      description: `Reserve funds on a card with a manual-capture Stripe payment intent, without charging it; Rollikey never custodies the funds. Use it at the start of a run; use rollikey_stripe_capture_holds to charge the run's holds once the run is verified, and rollikey_stripe_refund for money already captured.\n\n` +
-        `With paymentMethodId the intent is confirmed at once: the issuer authorizes amountCents and holdStatus is "requires_capture". Without it the intent stays unconfirmed, no funds are reserved, and capture later skips it, as it skips an authorization the issuer let expire. rollikey_revert cancels any uncaptured hold, confirmed or not, and refunds one already captured. The Stripe idempotency key and the intent's metadata come from the ledger row, so no key is passed and every call creates a new hold; description is free text stored on the intent.\n\n` +
-        `More than ${maxDollars} in one call, or a configured per-run dollar / item cap, returns isError: true with status "blocked" before Stripe is called; the refusal is still recorded in the run ledger. A declined card returns status "error" and holds nothing. Status "pending" means the Stripe outcome is unknown; rollikey_revert finds the intent by its metadata and cancels it. ${failCodes}`,
+      description:
+        `Reserve funds on a card with a manual-capture Stripe payment intent, without charging it. Use it at the start of a run; use rollikey_stripe_capture_holds to charge the run's holds once the run is verified, and rollikey_stripe_refund for money already captured.\n\n` +
+        `With paymentMethodId the intent is confirmed at once and holdStatus is "requires_capture"; without it no funds are reserved and capture later skips the hold. Every call creates a new hold. rollikey_revert cancels an uncaptured hold and refunds a captured one. More than ${maxDollars} in one call, or a configured per-run dollar / item cap, ${blocked('sent to Stripe')}. A declined card returns status "error" and holds nothing; status "pending" means the Stripe outcome is unknown, and rollikey_revert reconciles it. ${codes}`,
       inputSchema: documented(authorizeHoldSchema, {
         runId: runIdDoc,
         amountCents: 'Amount to hold in the smallest currency unit.',
@@ -449,36 +519,42 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
   if (operatorTools) server.registerTool(
     'rollikey_stripe_capture_holds',
     {
-      title: 'Capture the run\'s verified Stripe holds',
-      description: `Charge every hold the run still has authorized; operator tool. Call it only after the whole run was verified with rollikey_get_run; call rollikey_revert instead to release the holds of a run that went wrong (revert also refunds holds already captured). It takes only runId: there is no per-hold selection.\n\n` +
-        `Each applied hold is re-read at Stripe and captured on its own, best effort. Holds already captured, never confirmed, cancelled or expired land in skipped; a hold whose capture fails lands in failed while the others still settle, and that partial result is not flagged isError, so check failed. A hold captured at Stripe whose ledger update failed appears in both captured and failed. Holds still "pending" (unknown outcome) are not captured. In hosted Connect mode an application fee is taken on each capture (feeCents). Calling again is safe: captured holds are skipped and each capture reuses its own idempotency key.\n\n` +
-        `Not subject to the blast-radius gate or per-run caps. A reverted run fails at once with code "run_fenced"; "run_busy" means a revert or another call holds the run lock (retry shortly). Other failures return isError: true with status "error".`,
-      inputSchema: documented(captureHoldsSchema, { runId }),
+      title: 'Capture a run\'s verified Stripe holds (all or a subset)',
+      description:
+        `Charge the Stripe holds a run authorized with rollikey_stripe_authorize_hold; operator tool. Call it only after the run was verified with rollikey_get_run; call rollikey_revert instead to release the holds of a run that went wrong, and rollikey_stripe_refund to return money that was already captured.\n\n` +
+        `Omitting paymentIntentIds settles every open hold of the run; passing it captures only those, and an id that is not an applied hold of this run fails the whole call with code unknown_hold. Holds already captured, never confirmed, cancelled or expired land in skipped, and a hold whose capture fails lands in failed while the others still settle, without isError, so check failed. In hosted Connect mode each capture takes an application fee (feeCents). Safe to repeat, and not subject to the gate or per-run caps. A reverted run fails with code "run_fenced"; "run_busy" means retry shortly.`,
+      inputSchema: documented(captureHoldsSchema, {
+        runId,
+        paymentIntentIds: z.array(z.string().startsWith('pi_').max(255).describe('Payment intent id (pi_...).')).min(1).max(100).optional()
+          .describe('Payment intents to capture, each as returned by rollikey_stripe_authorize_hold in this run. Omit to capture every open hold of the run.'),
+      }),
       outputSchema: captureOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
-    (args) => guard(() => sp.captureHolds(withRun(args).runId)),
+    (args) => guard(() => {
+      const { runId: id, paymentIntentIds } = withRun(args);
+      return sp.captureHolds(id, paymentIntentIds ? { paymentIntentIds } : {});
+    }),
   );
 
   server.registerTool(
-    'rollikey_send_email',
+    'rollikey_stripe_refund',
     {
-      title: 'Send email via the staging airlock',
-      description: `Queue one outbound email in the staging airlock, delivered no earlier than ${hold}s later. Use rollikey_slack_post instead for Slack, where only high-blast posts are held. rollikey_revert inside the hold cancels the email; once delivered it cannot be recalled.\n\n` +
-        `The call itself sends nothing, which is why it is not marked destructive: it stores a queue row plus a Redis hold key and returns status "held" with releaseAt. A separate airlock worker sends it once both have expired, as one message to every address in to, and never for a reverted run. Delivery outcomes are not reported back to this call: a definitive SMTP rejection is retried with backoff and marked "failed" after 5 attempts, while an ambiguous one stays "releasing" and is never resent. rollikey_get_run shows status, attempts and error.\n\n` +
-        `Not subject to the per-call row / dollar gate. Each call counts as one item toward configured per-run item caps whatever the recipient count; a cap refusal returns isError: true with status "blocked". from defaults to the server sender. ${failCodes}`,
-      inputSchema: documented(emailRequestSchema, {
+      title: 'Refund a captured Stripe payment (gated + snapshotted)',
+      description:
+        `Return already-captured money on one Stripe payment intent or charge. Use it only for funds that were actually charged; use rollikey_stripe_authorize_hold instead to reserve new funds without charging, and rollikey_stripe_capture_holds to charge holds this run authorized.\n\n` +
+        `Pass exactly one of paymentIntentId and chargeId. Omitting amountCents refunds the whole remaining balance, which is resolved first so the gates test the real amount; asking for more than that balance fails with code over_refund. More than ${maxDollars} in one call, or a configured per-run dollar / item cap, ${blocked('sent to Stripe')}. A refund cannot be undone directly: rollikey_revert cancels it while it is still cancellable, and otherwise re-charges the same amount to the same customer and payment method (net zero). Status "pending" means the Stripe outcome is unknown, and rollikey_revert reconciles it. ${codes}`,
+      inputSchema: documented(refundRequestSchema, {
         runId: runIdDoc,
-        to: 'Recipient address, or an array of 1-50 addresses.',
-        subject: 'Subject line (1-998 chars).',
-        text: 'Plain-text body. Provide text, html or both.',
-        html: 'HTML body. Provide text, html or both.',
-        from: 'Sender address. Omit to use the server default sender.',
+        paymentIntentId: 'Payment intent to refund (pi_...). Provide exactly one of paymentIntentId or chargeId.',
+        chargeId: 'Charge to refund (ch_...). Provide exactly one of paymentIntentId or chargeId.',
+        amountCents: 'Amount to refund in the smallest currency unit. Omit for the full remaining refundable amount.',
+        reason: 'Stripe refund reason recorded on the refund.',
       }),
-      outputSchema: emailOutput,
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      outputSchema: refundOutput,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    mutate('email.send', (args) => sp.sendEmail(args)),
+    mutate('stripe.refund', (args) => sp.refund(args)),
   );
 
   const bucketDoc = 'Bucket name. Omit to use the server default bucket.';
@@ -488,9 +564,9 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     'rollikey_s3_put_object',
     {
       title: 'Put an S3 object (vault-snapshotted)',
-      description: `Create or overwrite one S3 object. Use rollikey_s3_delete_objects instead to remove objects. ${bucketNote}\n\n` +
-        `If the key exists, its bytes, headers and user metadata are copied server-side into the recovery vault before the write; rollikey_revert copies that version back and verifies it, or deletes the object if the key was new. Each call vaults on its own, so writing one key twice adds two ledger steps that LIFO unwinds to the original. Revert halts with code object_drift if the object changed after the agent's write, unless onDrift is "overwrite"; per-object ACLs are not restored. encoding says how body becomes bytes (base64 for binary), and contentType, the other headers and metadata are stored with them.\n\n` +
-        `If the object changes while it is being vaulted, the call fails with code object_changed and nothing is written. A definitive S3 rejection marks the step failed; a timeout leaves it pending, and rollikey_revert waits on it (code in_flight). Not subject to the per-call row / dollar gate; a configured per-run item cap returns isError: true with status "blocked". ${failCodes}`,
+      description:
+        `Create or overwrite one S3 object. Use rollikey_s3_delete_objects instead to remove objects. ${bucketNote}\n\n` +
+        `An existing key is first copied, with its headers and user metadata, into the recovery vault; rollikey_revert copies that version back, or deletes the object if the key was new, and halts with code object_drift if the object changed after the write, unless onDrift is "overwrite". Per-object ACLs are not restored. If the object changes while it is being vaulted, the call fails with code object_changed and writes nothing; a timeout leaves the step pending, and revert waits on it (code in_flight). Only a configured per-run item cap can block it (status "blocked"). ${codes}`,
       inputSchema: documented(s3PutRequestSchema, {
         runId,
         bucket: bucketDoc,
@@ -509,11 +585,14 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     },
     mutate('s3.put', (args) => sp.putObject(args)),
   );
+
   server.registerTool(
     'rollikey_s3_delete_objects',
     {
       title: 'Delete S3 objects (vault-snapshotted, bulk-gated)',
-      description: `Delete S3 objects by explicit keys or by prefix; every object is copied to the recovery vault first so rollikey_revert can restore it. Use rollikey_s3_delete_objects to remove objects; use rollikey_s3_put_object instead to overwrite one. keys and prefix are mutually exclusive; prefix is first resolved to the live matching keys, and more than ${bulk} matches blocks the call before any object is deleted. ${bucketNote} ${bulkNote('objects')} ${errNote}`,
+      description:
+        `Delete S3 objects by explicit keys or by prefix, copying each one to the recovery vault first so rollikey_revert can restore it. Use rollikey_s3_put_object instead to create or overwrite an object. ${bucketNote}\n\n` +
+        `Pass exactly one of keys and prefix; prefix is resolved to the keys matching at call time, and those count against the gate. More than ${bulk} objects in one call, or a configured per-run item cap, ${blocked('deleted')}. rollikey_revert copies each saved version back with its headers and metadata, and halts with code object_drift if a key was written again after the delete, unless onDrift is "overwrite". ${codes}`,
       inputSchema: documented(s3DeleteRequestSchema, {
         runId,
         bucket: bucketDoc,
@@ -525,86 +604,72 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     },
     mutate('s3.delete', (args) => sp.deleteObjects(args)),
   );
+
+  const repoNote = 'Pass owner and repo together, or omit both for the server default repository.';
+  const kindDoc = (verb: string) => `What to ${verb}: "issue" or "pull" (a pull request).`;
+
   server.registerTool(
-    'rollikey_s3_set_bucket_acl',
+    'rollikey_github_create_item',
     {
-      title: 'Set an S3 bucket ACL (public-exposure gated)',
-      description: `Lock a bucket's canned ACL to "private". Use rollikey_s3_put_object or rollikey_s3_delete_objects instead for object-level changes.\n\n` +
-        `acl decides the path. A public value ("public-read", "public-read-write" or "authenticated-read") never reaches an S3 write: the call returns isError: true with status "blocked" and records a blocked entry under runId (bucket is still resolved and its current ACL read for that record). "private" resolves bucket (the server default when omitted; the recovery vault bucket is refused) to an existing bucket, snapshots its full owner and grant list rather than just a canned name, then applies "private"; rollikey_revert writes those exact grants back and verifies them.\n\n` +
-        `If the prior ACL could not be read, the change still applies but revert halts on it with code acl_not_restorable. Revert also halts with code acl_drift if the ACL changed after the agent, unless onDrift is "overwrite". A missing bucket returns isError: true with status "error"; a configured per-run item cap blocks like a public acl. ${failCodes}`,
-      inputSchema: documented(s3AclRequestSchema, {
+      title: 'Create a GitHub issue or pull request (revert closes it)',
+      description:
+        `Open one new GitHub issue or pull request, recording its number so rollikey_revert can close it. Use rollikey_github_update_items instead to edit, close or reopen items that already exist.\n\n` +
+        `kind picks the path: "issue" rejects head and base, while "pull" requires both (the branch holding the changes, and the branch to merge into) and never merges. ${repoNote} GitHub cannot delete either kind, so rollikey_revert closes the item instead (an issue as "not planned"); it halts with code item_drift if the title, body or state changed after creation, unless onDrift is "overwrite", and with code pull_merged for a merged pull request. More than ${bulk} creations in one run, or a configured per-run item cap, returns isError: true with status "blocked" and creates nothing (logged in the run ledger). A timeout leaves the step pending, and revert waits on it (code in_flight). ${codes}`,
+      inputSchema: documented(githubCreateItemSchema, {
         runId,
-        bucket: 'Bucket name; it must already exist. Omit to use the server default bucket.',
-        acl: 'Canned ACL. Only "private" is applied; "public-read", "public-read-write" and "authenticated-read" are always blocked and only recorded.',
+        ...githubTarget,
+        kind: kindDoc('create'),
+        title: 'Title of the new item (1-256 chars).',
+        body: 'Markdown body. Omit for an empty body.',
+        labels: z.array(z.string().min(1).max(50).describe('Label name.')).max(100).optional().describe('Labels to apply; each must already exist in the repository.'),
+        assignees: z.array(z.string().regex(/^[A-Za-z0-9-]{1,39}$/).describe('GitHub login.')).max(10).optional().describe('Logins to assign (max 10).'),
+        head: 'Pull requests only, required for kind "pull": branch holding the changes, or owner:branch from a fork. Rejected for kind "issue".',
+        base: 'Pull requests only, required for kind "pull": branch the changes merge into. Rejected for kind "issue".',
       }),
-      outputSchema: s3Output(),
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      outputSchema: createItemOutput,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    mutate('s3.acl', (args) => sp.setBucketAcl(args)),
+    mutate('github.create_item', (args) => sp.githubCreateItem(args), (a) => {
+      if (a.kind === 'pull' && (!a.head || !a.base)) throw new RollikeyError('invalid_request', 'kind "pull" needs both head and base');
+      if (a.kind === 'issue' && (a.head !== undefined || a.base !== undefined)) throw new RollikeyError('invalid_request', 'head and base only apply to kind "pull"');
+    }),
   );
 
-  const patchOf = (kind: string) => documented(githubUpdateRequestSchema.shape.patch, {
+  const patchDoc = documented(githubPatchSchema, {
     title: 'New title (1-256 chars).',
     body: 'New body; null clears it.',
-    state: `Set to reopen or close the ${kind}.`,
-    labels: 'Full replacement label set (max 100).',
-    base: kind === 'pull request' ? 'New base branch of the pull request.' : 'Pull requests only; rejected for issues.',
-  }).describe(`Fields to change on every listed ${kind}; at least one. Omitted fields are left as they are.`);
-  const repoNote = 'owner and repo must be passed together, or both omitted to use the server default repository.';
-  const patchNote = 'Patch fields you omit stay untouched and are excluded from revert drift checks.';
-  const sandboxNote = 'Uses the offline sandbox unless a GitHub token is configured.';
-  const numbersOut = (kind: string) => z.array(z.number().int().describe(`${kind} number.`)).describe(`${kind} numbers that were changed.`);
+    state: '"closed" closes the item, "open" reopens it.',
+    labels: z.array(z.string().describe('Label name.')).max(100).optional().describe('Full replacement label set (max 100); [] removes every label.'),
+    base: 'New base branch. Only for kind "pull"; rejected for kind "issue".',
+  }).optional().describe('Fields to change on every listed item. Needed on every call with at least one field; fields left out stay as they are.');
 
   server.registerTool(
-    'rollikey_github_update_issues',
+    'rollikey_github_update_items',
     {
-      title: 'Edit or close GitHub issues (snapshotted, bulk-gated)',
-      description: `Edit or close GitHub issues; each issue's prior title, body, state and labels are snapshotted so rollikey_revert restores them. Use rollikey_github_update_issues for issues; use rollikey_github_update_pulls instead for pull requests (the only tool that can change a base branch). ${repoNote} The length of numbers is checked against the bulk gate before any API write. ${patchNote} ${bulkNote('issues')} ${sandboxNote} ${errNote}`,
-      inputSchema: documented(githubUpdateRequestSchema, {
+      title: 'Edit, close or reopen GitHub issues or pull requests (snapshotted, bulk-gated)',
+      description:
+        `Edit, close or reopen existing GitHub issues or pull requests, snapshotting each one first so rollikey_revert can restore it. Use rollikey_github_create_item instead to open a new one. It never merges and never deletes.\n\n` +
+        `kind says what numbers refers to; one call cannot mix issues and pull requests. patch applies to every listed item and needs at least one field (else code invalid_patch): labels replaces the whole label set, and base is rejected for kind "issue". ${repoNote} Every item is read before any write, so a refusal or an unknown number changes nothing: more than ${bulk} numbers in one call, or a configured per-run item cap, returns isError: true with status "blocked" (logged in the run ledger). A GitHub failure mid-batch returns status "error" with the earlier items already changed and recorded, and rollikey_revert undoes exactly those. Revert restores only the patched fields, and halts with code item_drift if one changed again afterwards, unless onDrift is "overwrite". ${codes}`,
+      inputSchema: z.object({
         runId,
-        ...githubTarget,
-        numbers: 'Issue numbers to update (1-500).',
-        patch: patchOf('issue'),
+        owner: githubUpdateRequestSchema.shape.owner.describe(githubTarget.owner),
+        repo: githubUpdateRequestSchema.shape.repo.describe(githubTarget.repo),
+        kind: z.enum(['issue', 'pull']).describe(kindDoc('update')),
+        numbers: z.array(z.number().int().positive().describe('Issue or pull request number.')).min(1).max(500)
+          .describe(`Numbers of the items to update, all of the given kind. More than ${bulk} in one call is blocked by the gate.`),
+        patch: patchDoc,
       }),
-      outputSchema: githubOutput('numbers', numbersOut('Issue')),
+      outputSchema: updateItemsOutput,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    mutate('github.issue_update', (args) => sp.updateIssues(args)),
-  );
-  server.registerTool(
-    'rollikey_github_update_pulls',
-    {
-      title: 'Edit or close GitHub pull requests (snapshotted, bulk-gated)',
-      description: `Edit, close or reopen GitHub pull requests, or move them to another base branch; it never merges. Use rollikey_github_update_issues instead for issues, which have no base. Each PR's title, body, state, labels and base are snapshotted before the first write so rollikey_revert can restore them.\n\n` +
-        `patch applies the same fields to every PR in numbers: state "closed" closes without merging, "open" reopens, and base retargets the PR. ${patchNote} Revert restores only the patched fields and halts with code item_drift if someone changed one of them after the agent, unless onDrift is "overwrite".\n\n` +
-        `Every PR is read before any write, so a gate refusal or an unknown number changes nothing. More than ${bulk} PRs in numbers, or a configured per-run item cap, returns isError: true with status "blocked", still recorded in the run ledger. PRs are then patched one at a time: a GitHub failure mid-batch returns status "error" with the earlier PRs already changed and recorded, and rollikey_revert undoes exactly those. ${sandboxNote} ${failCodes}`,
-      inputSchema: documented(githubUpdateRequestSchema, {
-        runId,
-        ...githubTarget,
-        numbers: 'Pull request numbers to update (1-500).',
-        patch: patchOf('pull request'),
-      }),
-      outputSchema: githubOutput('numbers', numbersOut('Pull request')),
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    },
-    mutate('github.pr_update', (args) => sp.updatePulls(args)),
-  );
-  server.registerTool(
-    'rollikey_github_delete_branches',
-    {
-      title: 'Delete GitHub branches (head-SHA snapshotted, protected-gated)',
-      description: `Delete GitHub branches; each branch's head commit SHA is saved first so rollikey_revert can recreate the ref at that commit. Use rollikey_github_update_pulls instead to close a pull request but keep its branch.\n\n` +
-        `Every name is validated and read before any delete. A missing branch fails with code branch_not_found, and a single protected branch (main, master or API-protected) blocks the whole call with isError: true and status "blocked", so nothing is deleted. Refs are then deleted one at a time; this removes the ref, not its commits. A GitHub failure mid-batch returns status "error" with the earlier branches already deleted and recorded, and rollikey_revert recreates exactly those. Revert halts with code branch_drift if a branch was re-created at a different commit.\n\n` +
-        `More than ${bulk} branches, or a configured per-run item cap, returns isError: true with status "blocked"; every refusal is still recorded in the run ledger. ${repoNote} ${sandboxNote} ${failCodes}`,
-      inputSchema: documented(githubDeleteBranchesSchema, {
-        runId,
-        ...githubTarget,
-        branches: 'Branch names to delete (1-500), without "refs/heads/".',
-      }),
-      outputSchema: githubOutput('branches', z.array(z.string().describe('Branch name.')).describe('Branches that were deleted.')),
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    },
-    mutate('github.branch_delete', (args) => sp.deleteBranches(args)),
+    mutate(
+      (a) => (a.kind === 'pull' ? 'github.pr_update' : 'github.issue_update'),
+      ({ kind, patch, ...rest }) => (kind === 'pull' ? sp.updatePulls({ ...rest, patch: patch! }) : sp.updateIssues({ ...rest, patch: patch! })),
+      (a) => {
+        if (!a.patch || Object.keys(a.patch).length === 0) throw new RollikeyError('invalid_patch', 'patch needs at least one field');
+        if (a.kind === 'issue' && a.patch.base !== undefined) throw new RollikeyError('invalid_patch', 'patch.base only applies to kind "pull"');
+      },
+    ),
   );
 
   const channelDoc = 'Channel name, with or without a leading "#".';
@@ -612,70 +677,62 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
   server.registerTool(
     'rollikey_slack_post',
     {
-      title: 'Post to Slack (airlock for high-blast messages)',
-      description: `Post one Slack message. Broadcast mentions in text (<!here>, <!channel>, <!everyone> or their @ forms), a channel matching the configured external / shared prefixes, or a server configured with an incoming webhook instead of a bot token send the post into the ${hold}s Redis airlock, where rollikey_revert cancels it; any other post executes immediately and revert deletes it. Webhook posts cannot be deleted once sent. Use rollikey_slack_post for Slack; use rollikey_send_email instead for email, which is always held. More than ${bulk} posts in one run returns isError: true with status "blocked" (spam spike). ${errNote}`,
+      title: 'Post a new Slack message (airlock for high-blast posts)',
+      description:
+        `Post one new Slack message. Use rollikey_slack_edit_message instead to change a message that is already posted, and rollikey_send_email for email.\n\n` +
+        `A post that carries a broadcast mention (<!here>, <!channel>, <!everyone> or their @ forms), targets a channel matching the configured external / shared prefixes, or goes out through an incoming webhook is held in the ${hold}s airlock (status "held"), where rollikey_revert cancels it before delivery. Any other post is delivered at once (status "applied", with the ts rollikey_slack_edit_message needs), and revert deletes it; a webhook post already sent cannot be deleted. More than ${bulk} posts in one run, or a configured per-run item cap, returns isError: true with status "blocked" and posts nothing (logged in the run ledger). ${codes}`,
       inputSchema: documented(slackPostSchema, {
         runId,
         channel: channelDoc,
         text: 'Message text (1-4000 chars). Broadcast mentions route the post through the airlock.',
-        threadTs: 'Parent message ts to reply in a thread.',
+        threadTs: 'ts of the parent message to reply to in a thread. Omit for a top-level post.',
       }),
       outputSchema: slackOutput,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     mutate('slack.post', (args) => sp.slackPost(args)),
   );
-  server.registerTool(
-    'rollikey_slack_archive_channel',
-    {
-      title: 'Archive a Slack channel (always blocked)',
-      description: `Policy stub: archiving a Slack channel is never permitted for agents. Every call returns isError: true with status "blocked" and a reason, records channel (normalized with or without "#") and runId as a blocked ledger snapshot for operator review, and makes no Slack request. destructiveHint: true reflects the channel-archiving intent gated for human approval, and idempotentHint: false reflects that every call appends a new blocked entry to the runId ledger even though no Slack API request is sent. Use rollikey_slack_post to post messages; use this tool only to surface an archive request for human follow-up.`,
-      inputSchema: documented(slackArchiveSchema, { runId, channel: channelDoc }),
-      outputSchema: archiveOutput,
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-    },
-    mutate('slack.archive', (args) => sp.slackArchive(args)),
-  );
 
-  if (operatorTools) server.registerTool(
-    'rollikey_revert',
+  server.registerTool(
+    'rollikey_slack_edit_message',
     {
-      title: 'Revert a run',
+      title: 'Edit the text of a posted Slack message (revert restores it)',
       description:
-        'Undo a whole run; operator tool. It calls out to every system the run touched. Use rollikey_get_run instead to only inspect what the run did.\n\n' +
-        'It takes the run lock, fences the run (every later call in it fails with "run_fenced"), cancels its still-held emails and Slack posts, then undoes applied steps in strict last-in-first-out order: restore Postgres rows, cancel or compensate Stripe refunds and holds, restore S3 objects and ACLs, restore GitHub issues / PRs and recreate branches, delete posted Slack messages. Blocked and failed calls changed nothing and are skipped. LIFO halts at the first step it cannot undo and leaves every older step untouched: a target changed after the agent (under the default onDrift "halt"), a failed compensation, or an S3 / GitHub call still in flight (code in_flight). skipStepIds skips acknowledged revert_failed steps so older steps still unwind, without forcing onDrift "overwrite" on the whole run.\n\n' +
-        'Safe to call again: it resumes after a halt. Status "partial" lists the seqs still remaining; "reverted" means done. Emails already sent are listed in emails.alreadySent, and side effects that cannot be recalled, such as webhook Slack posts, in unrecallable. Failures return isError: true with status "error" and a code; "run_busy" means another revert or call holds the run lock (retry shortly).',
-      inputSchema: z.object({
+        `Replace the text of one Slack message the bot has already posted, saving the previous text so rollikey_revert can put it back. Use rollikey_slack_post instead to send a new message; this tool cannot delete a message, only rollikey_revert of the run that posted it does.\n\n` +
+        `channel and ts together identify the message: pass both exactly as a rollikey_slack_post result with status "applied" returned them (a post still held in the airlock has no ts yet, and webhook messages cannot be edited). ts does not change when a message is edited, so later edits reuse it. text is the complete new message, not an addition: to append a line, send the old text plus the new line. For example, {"runId": "task-42", "channel": "eng", "ts": "1712345678.000200", "text": "Deploy moved to 6pm"}.\n\n` +
+        `The edit overwrites the visible text in place and takes effect at once, bypassing the airlock, and Slack marks the message as edited. The previous text survives only in the run ledger, so rollikey_revert is the one way back; it halts with code message_drift if the message was edited again afterwards, unless onDrift is "overwrite". Because nothing is held, text that adds a broadcast mention the message did not already carry (<!here>, <!channel>, <!everyone> or their @ forms) returns isError: true with status "blocked" and changes nothing, as do more than ${bulk} edits in one run or a configured per-run item cap; refusals are logged in the run ledger. An unknown ts fails with code message_not_found. ${codes}`,
+      inputSchema: documented(slackEditSchema, {
         runId,
-        onDrift: z.enum(['halt', 'overwrite']).optional().describe('When live state changed after the agent: "halt" (default) stops for review; "overwrite" restores anyway.'),
-        skipStepIds: z.array(z.string().regex(/^\d{1,19}$/)).max(500).optional()
-          .describe('Operator only: snapshot ids of acknowledged revert_failed steps to skip so LIFO can continue past them.'),
+        channel: 'Channel name, with or without a leading "#".',
+        ts: 'Slack message ts, e.g. "1712345678.000200".',
+        text: 'New message text (1-4000 chars).',
       }),
-      outputSchema: revertOutput,
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+      outputSchema: editOutput,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
-    (args) =>
-      guard(async () => {
-        const { runId: id, onDrift, skipStepIds } = withRun(args);
-        const report = await sp.revert(id, { ...(onDrift ? { onDrift } : {}), ...(skipStepIds?.length ? { skipStepIds } : {}) });
-        return { status: report.complete ? 'reverted' : 'partial', ...report };
-      }),
+    mutate('slack.edit_message', (args) => sp.slackEditMessage(args)),
   );
 
   server.registerTool(
-    'rollikey_get_run',
+    'rollikey_send_email',
     {
-      title: 'Inspect a run',
+      title: 'Send an email through the staging airlock',
       description:
-        'Read the full audit record of one run without changing anything. Use rollikey_get_run to see what the agent did, why a call was blocked, which emails / Slack posts are still held, or what a revert changed; use rollikey_revert instead to undo the run. ' +
-        'When the server pins a run, the pinned runId overrides the runId you pass; an unrecorded runId returns empty arrays with no writes and no error. ' +
-        'Bounded to that single run and unpaginated: every snapshot (blocked ones included) and airlock row comes back in one response with full request / before_state payloads. ' +
-        'There is no fence flag: a reverted run shows reverted / revert_failed snapshots and cancelled queue rows. Failures return isError: true with status "error".',
-      inputSchema: z.object({ runId }),
-      outputSchema: runOutput,
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        `Queue one outbound email in the staging airlock, delivered no earlier than ${hold}s later. Use rollikey_slack_post instead for Slack, where only high-blast posts are held. rollikey_revert inside the hold cancels the email; once delivered it cannot be recalled.\n\n` +
+        `The call itself sends nothing, which is why it is not marked destructive: it returns status "held" with releaseAt, and a separate airlock worker later sends one message to every address in to, never for a reverted run. Delivery outcomes are not reported back to this call: a definitive SMTP rejection is retried with backoff and marked "failed" after 5 attempts, while an ambiguous one stays "releasing" and is never resent; rollikey_get_run shows status, attempts and error. At least one of text and html is required. Each call counts as one item toward a configured per-run item cap, whose refusal returns isError: true with status "blocked". ${codes}`,
+      inputSchema: documented(emailRequestSchema, {
+        runId: runIdDoc,
+        to: z.preprocess((v) => (typeof v === 'string' ? [v] : v), z.array(z.email().describe('Recipient address.')).min(1).max(50))
+          .describe('Recipient addresses (1-50); all receive the same single message.'),
+        subject: 'Subject line (1-998 chars).',
+        text: 'Plain-text body. Provide text, html or both.',
+        html: 'HTML body. Provide text, html or both.',
+        from: 'Sender address. Omit to use the server default sender.',
+      }),
+      outputSchema: emailOutput,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    (args) => guard(() => sp.getRun(withRun(args).runId)),
+    mutate('email.send', (args) => sp.sendEmail(args)),
   );
 
   const promptRunId = z.object({ runId: z.string().regex(RUN_ID_PATTERN).describe('Run to work on.') });
@@ -686,14 +743,14 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       'audit_before_capture',
       {
         title: 'Audit a run before capturing its holds',
-        description: 'Inspect a run read-only, then either capture its Stripe holds or revert it.',
+        description: 'Inspect a run read-only with rollikey_get_run, then either capture its Stripe holds (all or a subset) or revert it.',
         argsSchema: promptRunId,
       },
       ({ runId: id }) => userText([
         `Audit Rollikey run "${id}" before settling it.`,
-        `1. Call rollikey_get_run with runId "${id}" and read every snapshot and airlock row.`,
-        '2. Confirm there are no unexpected snapshots with status "blocked" or "failed", no "pending" step with an unknown outcome, and that every applied step matches what the task intended.',
-        `3. If everything checks out, call rollikey_stripe_capture_holds with runId "${id}". Otherwise call rollikey_revert with runId "${id}" to fence the run, cancel held airlock messages and unwind applied steps in LIFO order.`,
+        `1. Call rollikey_get_run with runId "${id}" and read every snapshot and airlock row. To focus, repeat it with stepStatus "blocked", "failed" or "pending", or with airlockStatus "held".`,
+        '2. Confirm there are no unexpected snapshots with status "blocked" or "failed", no "pending" step with an unknown outcome, and that every applied step (db.insert, pg.update, pg.delete, stripe.*, s3.*, github.*, slack.*) matches what the task intended.',
+        `3. If everything checks out, call rollikey_stripe_capture_holds with runId "${id}"; pass paymentIntentIds to settle only the holds you verified. Otherwise call rollikey_revert with runId "${id}" to fence the run, cancel held airlock messages and unwind applied steps in LIFO order.`,
         'Report what you found and which path you took.',
       ].join('\n')),
     );
@@ -701,13 +758,13 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
       'recover_drifted_run',
       {
         title: 'Recover a run whose revert halted on drift',
-        description: 'Review drifted and revert_failed steps of a run with a human, then resume the revert.',
+        description: 'Review the revert_failed steps of a run with a human, then resume rollikey_revert with skipStepIds or onDrift "overwrite".',
         argsSchema: promptRunId,
       },
       ({ runId: id }) => userText([
         `Recover Rollikey run "${id}" after its revert halted.`,
-        `1. Call rollikey_get_run with runId "${id}". Find snapshots with status "revert_failed"; their error and compensation fields name the drifted targets (rows, objects, items or branches changed after the agent).`,
-        '2. Summarize each drifted or revert_failed step for a human: what the agent changed, what changed afterwards, and what restoring would overwrite.',
+        `1. Call rollikey_get_run with runId "${id}" and stepStatus "revert_failed". The error and compensation fields of each snapshot name the drifted targets (rows, objects, GitHub items or Slack messages changed after the agent) or the reason the step cannot be undone, such as a merged pull request.`,
+        '2. Summarize each revert_failed step for a human: what the agent changed, what changed afterwards, and what restoring would overwrite.',
         `3. After explicit human approval, resume rollikey_revert with runId "${id}" and either skipStepIds (snapshot ids of revert_failed steps to leave as they are, so earlier steps still unwind) or onDrift "overwrite" (restore every drifted target anyway).`,
         'Do not call rollikey_revert before the human decides.',
       ].join('\n')),
@@ -719,7 +776,7 @@ export function createMcpServer(sp: Rollikey, guards: McpGuards = mcpGuardsFromE
     new ResourceTemplate('rollikey://runs/{runId}', { list: undefined }),
     {
       title: 'Run audit record',
-      description: 'Read-only JSON audit record of one run: the same payload rollikey_get_run returns. When the server pins a run, the pinned runId overrides the one in the URI.',
+      description: 'Read-only JSON audit record of one run: the unfiltered payload of rollikey_get_run (every snapshot, airlock email and Slack post). When the server pins a run, the pinned runId overrides the one in the URI.',
       mimeType: 'application/json',
     },
     async (uri, variables) => {

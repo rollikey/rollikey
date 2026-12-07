@@ -558,7 +558,7 @@ describe('(g) SDK typed helpers and MCP run guards', () => {
     await client.connect(clientSide);
     try {
       const names = (await client.listTools()).tools.map((t) => t.name);
-      assert.equal(names.length, 14);
+      assert.equal(names.length, 13);
       assert.ok(!names.includes('rollikey_revert') && !names.includes('rollikey_stripe_capture_holds'));
       const post = async () => (await client.callTool({ name: 'rollikey_slack_post', arguments: { runId: 'elsewhere', channel: 'eng', text: 'hi' } })).structuredContent as Record<string, unknown>;
       assert.equal((await post()).runId, pinned);
