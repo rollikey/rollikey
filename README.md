@@ -1,6 +1,6 @@
 # <img src="assets/rollikey-logo.svg" alt="Rollikey" width="40" height="40" align="absmiddle">&nbsp;Rollikey
 
-<a href="https://tally.so/r/J1l5dY"><img src="https://img.shields.io/static/v1?label=hosted%20pilot&message=apply%20%E2%86%92&color=10B981" alt="Hosted Pilot" height="20"></a> <a href="https://www.npmjs.com/package/@rollikey/sdk"><img src="https://img.shields.io/static/v1?label=%40rollikey%2Fsdk&message=v0.2.4&color=FE7D37" alt="npm: @rollikey/sdk" height="20"></a> <a href="https://www.npmjs.com/package/@rollikey/mcp"><img src="https://img.shields.io/static/v1?label=%40rollikey%2Fmcp&message=v0.2.4&color=FE7D37" alt="npm: @rollikey/mcp" height="20"></a> <a href="https://github.com/rollikey/rollikey/actions/workflows/ci.yml"><img src="https://img.shields.io/static/v1?label=CI&message=passing&color=10B981" alt="CI" height="20"></a> <a href="https://github.com/rollikey/rollikey/actions/workflows/codeql.yml"><img src="https://img.shields.io/static/v1?label=CodeQL&message=passing&color=10B981" alt="CodeQL" height="20"></a> <a href="https://glama.ai/mcp/servers/rollikey/rollikey"><img src="https://glama.ai/mcp/servers/rollikey/rollikey/badges/score.svg" alt="Glama MCP Score" height="20"></a>
+<a href="https://apply.rollikey.com/cloud"><img src="https://img.shields.io/static/v1?label=hosted%20pilot&message=apply%20%E2%86%92&color=10B981" alt="Hosted Pilot" height="20"></a> <a href="https://www.npmjs.com/package/@rollikey/sdk"><img src="https://img.shields.io/static/v1?label=%40rollikey%2Fsdk&message=v0.2.4&color=FE7D37" alt="npm: @rollikey/sdk" height="20"></a> <a href="https://www.npmjs.com/package/@rollikey/mcp"><img src="https://img.shields.io/static/v1?label=%40rollikey%2Fmcp&message=v0.2.4&color=FE7D37" alt="npm: @rollikey/mcp" height="20"></a> <a href="https://github.com/rollikey/rollikey/actions/workflows/ci.yml"><img src="https://img.shields.io/static/v1?label=CI&message=passing&color=10B981" alt="CI" height="20"></a> <a href="https://github.com/rollikey/rollikey/actions/workflows/codeql.yml"><img src="https://img.shields.io/static/v1?label=CodeQL&message=passing&color=10B981" alt="CodeQL" height="20"></a> <a href="https://glama.ai/mcp/servers/rollikey/rollikey"><img src="https://glama.ai/mcp/servers/rollikey/rollikey/badges/score.svg" alt="Glama MCP Score" height="20"></a>
 
 Deterministic rollback and blast-radius proxy for AI agents across PostgreSQL, Stripe, AWS S3, GitHub, and Slack/Email:
 
@@ -104,7 +104,7 @@ or send `Authorization: Bearer …`.
 
 Skip self-hosting Postgres, Redis, and the airlock worker. We deploy, secure, and manage a dedicated Rollikey instance wired to your stack—complete with private auth, custom blast-radius limits, connector allow-lists, and airlock hold windows.
 
-> **Cohort-1 Hosted Pilot ($1,000/mo · 24-month rate lock):** Turnkey hosted airlock and custom guardrails for startup teams shipping agents in production. [**Apply for a Hosted Pilot →**](https://tally.so/r/J1l5dY)
+> **Cohort-1 Hosted Pilot ($1,000/mo · 24-month rate lock):** Turnkey hosted airlock and custom guardrails for startup teams shipping agents in production. [**Apply for a Hosted Pilot →**](https://apply.rollikey.com/cloud)
 
 ### Self-Hosting on Railway (Internal Use)
 
