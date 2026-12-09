@@ -37,6 +37,28 @@ try { await myAgent(run); } catch { await run.revert(); }   // 2-3. unchanged ag
 `run.revert()` cancels held emails/Slack posts, then undoes every applied action in reverse order.
 Bulk spikes are blocked before they execute (more than 10 rows/objects, more than $1,000 per call).
 
+### Fail-closed drift handling
+
+`revert()` runs with `onDrift: 'halt'` by default. If a human or webhook edited a target after the agent's write,
+LIFO stops at that step instead of overwriting the newer state. Check the report:
+
+```ts
+try {
+  await myAgent(run);
+} catch (err) {
+  const report = await run.revert();              // RevertReport, onDrift: 'halt'
+  if (!report.complete) {                         // status: 'partial': halted, nothing overwritten
+    const halted = report.steps.find((s) => s.status === 'revert_failed');
+    // halted.code: 'row_drift' | 'object_drift' | 'item_drift' | 'message_drift' | ...
+    console.error(`revert halted at seq ${halted?.seq} (${halted?.code})`, { drifted: halted?.drifted, remaining: report.remaining });
+  }
+  throw err;
+}
+```
+
+Operator override after review: `run.revert({ onDrift: 'overwrite' })` restores the snapshot over the newer edit.
+To accept a `revert_failed` step and continue LIFO past it: `run.revert({ skipStepIds: [halted.snapshotId] })` (listed in `skipped`; its side effect is not undone).
+
 ### MCP (Claude Desktop, Cursor, any MCP client)
 
 ```json
