@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="Rollikey 15-Second Console Crash Sandbox">
+<title>Rollikey 15-Second Console Crash Sandbox</title>
+<style>
+.s{font-family:-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;}
+.m{font-family:ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;}
+.tn{font-variant-numeric:tabular-nums;}
+.ring{transform-origin:0 0;animation:ring 1.8s cubic-bezier(.2,.8,.2,1) infinite;}
+@keyframes ring{0%{transform:scale(1);opacity:.55}100%{transform:scale(3);opacity:0}}
+.glow{animation:glow 2.4s ease-in-out infinite;}
+@keyframes glow{0%,100%{opacity:.35}50%{opacity:1}}
+.a{animation-duration:15s;animation-iteration-count:infinite;animation-fill-mode:both;}
+@keyframes k1{0%,5.333%{opacity:0;transform:translateY(6px)}8.000%,98.000%{opacity:1;transform:translateY(0)}100%{opacity:0;transform:translateY(0)}}
+@keyframes p1{0%,5.333%{opacity:1}8.000%,98.000%{opacity:0}100%{opacity:1}}
+@keyframes k2{0%,26.667%{opacity:0;transform:translateY(6px)}29.333%,98.000%{opacity:1;transform:translateY(0)}100%{opacity:0;transform:translateY(0)}}
+@keyframes p2{0%,26.667%{opacity:1}29.333%,98.000%{opacity:0}100%{opacity:1}}
+@keyframes k3{0%,48.000%{opacity:0;transform:translateY(6px)}50.667%,98.000%{opacity:1;transform:translateY(0)}100%{opacity:0;transform:translateY(0)}}
+@keyframes p3{0%,48.000%{opacity:1}50.667%,98.000%{opacity:0}100%{opacity:1}}
+@keyframes k4{0%,69.333%{opacity:0;transform:translateY(6px)}72.000%,98.000%{opacity:1;transform:translateY(0)}100%{opacity:0;transform:translateY(0)}}
+@keyframes p4{0%,69.333%{opacity:1}72.000%,98.000%{opacity:0}100%{opacity:1}}
+@keyframes k5{0%,74.667%{opacity:0;transform:translateY(6px)}77.333%,98.000%{opacity:1;transform:translateY(0)}100%{opacity:0;transform:translateY(0)}}
+@keyframes p5{0%,74.667%{opacity:1}77.333%,98.000%{opacity:0}100%{opacity:1}}
+.st.k1{animation-name:k1;animation-timing-function:cubic-bezier(.2,.8,.2,1);}
+.st.k2{animation-name:k2;animation-timing-function:cubic-bezier(.2,.8,.2,1);}
+.st.k3{animation-name:k3;animation-timing-function:cubic-bezier(.2,.8,.2,1);}
+.st.k4{animation-name:k4;animation-timing-function:cubic-bezier(.2,.8,.2,1);}
+.sc{animation-name:k5;animation-timing-function:cubic-bezier(.2,.8,.2,1);}
+.pend.p1{animation-name:p1;}
+.pend.p2{animation-name:p2;}
+.pend.p3{animation-name:p3;}
+.pend.p4{animation-name:p4;}
+.pend.p5{animation-name:p5;}
+.pend{opacity:0;}
+@keyframes q1{0%,26.133%{opacity:1}26.667%,98.000%{opacity:0}100%{opacity:1}}
+.t1{opacity:0;animation-name:q1;animation-timing-function:linear;}
+@keyframes q2{0%,26.133%{opacity:0}26.667%,47.467%{opacity:1}48.000%,100%{opacity:0}}
+.t2{opacity:0;animation-name:q2;animation-timing-function:linear;}
+@keyframes q3{0%,47.467%{opacity:0}48.000%,68.800%{opacity:1}69.333%,100%{opacity:0}}
+.t3{opacity:0;animation-name:q3;animation-timing-function:linear;}
+@keyframes q4{0%,68.800%{opacity:0}69.333%,74.133%{opacity:1}74.667%,100%{opacity:0}}
+.t4{opacity:0;animation-name:q4;animation-timing-function:linear;}
+@keyframes qc{0%,74.133%{opacity:0}74.667%,98.000%{opacity:1}100%{opacity:0}}
+.tc,.tcb{animation-name:qc;animation-timing-function:linear;}
+@keyframes prog{0%{transform:scaleX(0);opacity:1}74.667%,98.000%{transform:scaleX(1);opacity:1}100%{transform:scaleX(1);opacity:0}}
+.prog{transform-origin:0 0;animation-name:prog;animation-timing-function:linear;}
+
+@media (prefers-reduced-motion: reduce){
+.a,.ring,.glow,.drain,.sweep{animation:none!important;}
+.pend,.t1,.t2,.t3,.t4,.ring{opacity:0!important;}
+.tc,.tcb,.st,.sc{opacity:1!important;transform:none!important;}
+.prog{transform:none!important;opacity:1!important;}
+}
+</style>
+<defs><linearGradient id="spec" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#10B981" stop-opacity="0"/><stop offset="0.5" stop-color="#10B981" stop-opacity="0.95"/><stop offset="1" stop-color="#10B981" stop-opacity="0"/></linearGradient></defs>
+<rect x="0.5" y="0.5" width="1199" height="539" rx="20" fill="#0A0A0A" stroke="#222226" stroke-width="1"/><rect x="12.5" y="12.5" width="1175" height="515" rx="16" fill="#111114" stroke="#222226" stroke-width="1"/><rect x="180" y="12" width="840" height="1.5" fill="url(#spec)"/>
+<g transform="translate(36 32)"><circle r="4" fill="#10B981" class="ring" style="animation-delay:0s"/><circle r="4" fill="#10B981"/></g>
+<text x="50" y="36.5" class="s" font-size="13" fill="#A1A1AA"><tspan fill="#F4F4F5" font-weight="600">acme.rollikey.com/demo</tspan><tspan> · Isolated 5,000-Row Crash Sandbox</tspan></text>
+<text x="1164" y="36.5" class="s" font-size="13" fill="#A1A1AA" text-anchor="end">Zero Live Keys Required · Deterministic Engine</text>
+<rect x="12.5" y="52" width="1175" height="1" fill="#222226"/>
+<g><rect x="32" y="66" width="196" height="28" rx="14" fill="rgba(255,255,255,0.03)" stroke="#2E2E34" stroke-width="1"/><text x="130" y="84.5" class="m t1 a" font-size="12.5" fill="#F4F4F5" font-weight="600" text-anchor="middle">Step 1 of 4</text><text x="130" y="84.5" class="m t2 a" font-size="12.5" fill="#F4F4F5" font-weight="600" text-anchor="middle">Step 2 of 4</text><text x="130" y="84.5" class="m t3 a" font-size="12.5" fill="#F4F4F5" font-weight="600" text-anchor="middle">Step 3 of 4</text><text x="130" y="84.5" class="m t4 a" font-size="12.5" fill="#F4F4F5" font-weight="600" text-anchor="middle">Step 4 of 4</text></g>
+<g class="tcb a"><rect x="32" y="66" width="196" height="28" rx="14" fill="#0F2A20" stroke="rgba(16,185,129,0.42)" stroke-width="1"/><text x="130" y="84.5" class="m" font-size="12.5" fill="#34D399" font-weight="700" text-anchor="middle">Step 4 of 4 · Complete</text></g>
+<rect x="244" y="77" width="170" height="6" rx="3" fill="#222226"/>
+<g transform="translate(244 77)"><rect x="0" y="0" width="170" height="6" rx="3" fill="#10B981" class="prog a"/></g>
+<text x="424" y="84" class="m" font-size="11.5" fill="#71717A">15s</text>
+<g transform="translate(483 67) scale(0.013458)"><path d="M966 287A679 679 0 0 0 465 1420L368 1527L748 1562L675 1198L568 1310A531 531 0 0 1 966 435Z" fill="#FFFFFF"/><path d="M966 287A679 679 0 0 0 465 1420L368 1527L748 1562L675 1198L568 1310A531 531 0 0 1 966 435Z" fill="#10B981" transform="rotate(180 966 966)"/><polygon points="752,973 820,908 911,999 1112,797 1180,864 911,1133" fill="#10B981"/></g>
+<text x="517" y="86" class="s" font-size="16" fill="#F4F4F5" font-weight="600"><tspan fill="#F4F4F5">Console</tspan><tspan fill="#A1A1AA"> · Crash Sandbox</tspan></text>
+<g><rect x="860" y="66" width="308" height="28" rx="14" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/><text x="1014" y="84.5" class="s" font-size="12.5" fill="#34D399" font-weight="600" text-anchor="middle">Interactive Pause / Play on rollikey.com ↗</text></g>
+<rect x="12.5" y="108" width="1175" height="1" fill="#222226"/>
+<rect x="28" y="120" width="564" height="396" rx="14" fill="rgba(255,255,255,0.015)" stroke="rgba(239,68,68,0.40)" stroke-width="1" id="pr"/>
+<rect x="68" y="120" width="484" height="1.5" fill="#EF4444" opacity="0.7"/>
+<g transform="translate(50 144)"><circle r="4.5" fill="#EF4444" class="ring" style="animation-delay:0s"/><circle r="4.5" fill="#EF4444"/></g>
+<text x="64" y="149" class="s" font-size="15" fill="#F87171" font-weight="700">Unprotected AI Agent</text>
+<text x="576" y="149" class="m" font-size="12" fill="#71717A" text-anchor="end">Raw API Keys · No Gates</text>
+<g class="pend p1 a"><rect x="40" y="164" width="540" height="58" rx="12" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1" id="r1"/><text x="58" y="198" class="m" font-size="12" fill="#71717A" font-weight="700">01</text><text x="88" y="198" class="s" font-size="13" fill="#71717A">Step 1 · Waiting for agent…</text></g>
+<g class="st k1 a"><rect x="40" y="164" width="540" height="58" rx="12" fill="#111114"/><rect x="40" y="164" width="540" height="58" rx="12" fill="rgba(239,68,68,0.12)" stroke="rgba(239,68,68,0.40)" stroke-width="1"/><text x="58" y="198" class="m" font-size="12" fill="#F87171" font-weight="700">01</text><text x="88" y="188" class="s" font-size="14.5" fill="#F4F4F5" font-weight="600">pg.delete</text><text x="88" y="208" class="s" font-size="13" fill="#A1A1AA">240 customer rows wiped (200 OK)</text><rect x="468" y="181" width="100" height="24" rx="12" fill="rgba(239,68,68,0.12)" stroke="rgba(239,68,68,0.40)" stroke-width="1"/><text x="518" y="197.32" class="m" font-size="12" fill="#F87171" font-weight="700" text-anchor="middle">-$4,200</text></g>
+<g class="pend p2 a"><rect x="40" y="230" width="540" height="58" rx="12" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1" id="r2"/><text x="58" y="264" class="m" font-size="12" fill="#71717A" font-weight="700">02</text><text x="88" y="264" class="s" font-size="13" fill="#71717A">Step 2 · Waiting for agent…</text></g>
+<g class="st k2 a"><rect x="40" y="230" width="540" height="58" rx="12" fill="#111114"/><rect x="40" y="230" width="540" height="58" rx="12" fill="rgba(239,68,68,0.12)" stroke="rgba(239,68,68,0.40)" stroke-width="1"/><text x="58" y="264" class="m" font-size="12" fill="#F87171" font-weight="700">02</text><text x="88" y="254" class="s" font-size="14.5" fill="#F4F4F5" font-weight="600">stripe.refund</text><text x="88" y="274" class="s" font-size="13" fill="#A1A1AA">$1,800 duplicate live refund batch</text><rect x="468" y="247" width="100" height="24" rx="12" fill="rgba(239,68,68,0.12)" stroke="rgba(239,68,68,0.40)" stroke-width="1"/><text x="518" y="263.32" class="m" font-size="12" fill="#F87171" font-weight="700" text-anchor="middle">-$1,800</text></g>
+<g class="pend p3 a"><rect x="40" y="296" width="540" height="58" rx="12" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1" id="r3"/><text x="58" y="330" class="m" font-size="12" fill="#71717A" font-weight="700">03</text><text x="88" y="330" class="s" font-size="13" fill="#71717A">Step 3 · Waiting for agent…</text></g>
+<g class="st k3 a"><rect x="40" y="296" width="540" height="58" rx="12" fill="#111114"/><rect x="40" y="296" width="540" height="58" rx="12" fill="rgba(239,68,68,0.12)" stroke="rgba(239,68,68,0.40)" stroke-width="1"/><text x="58" y="330" class="m" font-size="12" fill="#F87171" font-weight="700">03</text><text x="88" y="320" class="s" font-size="14.5" fill="#F4F4F5" font-weight="600">s3.delete + email</text><text x="88" y="340" class="s" font-size="13" fill="#A1A1AA">18 PDFs wiped &amp; 40 VIP emails sent</text><rect x="468" y="313" width="100" height="24" rx="12" fill="rgba(239,68,68,0.12)" stroke="rgba(239,68,68,0.40)" stroke-width="1"/><text x="518" y="329.32" class="m" font-size="12" fill="#F87171" font-weight="700" text-anchor="middle">-$3,000</text></g>
+<g class="pend p4 a"><rect x="40" y="362" width="540" height="58" rx="12" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1" id="r4"/><text x="58" y="396" class="m" font-size="12" fill="#71717A" font-weight="700">04</text><text x="88" y="396" class="s" font-size="13" fill="#71717A">Step 4 · Waiting for agent…</text></g>
+<g class="st k4 a"><rect x="40" y="362" width="540" height="58" rx="12" fill="#111114"/><rect x="40" y="362" width="540" height="58" rx="12" fill="rgba(239,68,68,0.12)" stroke="rgba(239,68,68,0.40)" stroke-width="1"/><text x="58" y="396" class="m" font-size="12" fill="#F87171" font-weight="700">04</text><text x="88" y="386" class="s" font-size="14.5" fill="#F4F4F5" font-weight="600">Agent Crash</text><text x="88" y="406" class="s" font-size="13" fill="#A1A1AA">Unhandled timeout · Corruption permanent</text><rect x="468" y="379" width="100" height="24" rx="12" fill="rgba(239,68,68,0.12)" stroke="rgba(239,68,68,0.40)" stroke-width="1"/><text x="518" y="395.32" class="m" font-size="12" fill="#F87171" font-weight="700" text-anchor="middle">Failed</text></g>
+<g class="pend p5 a"><rect x="40" y="432" width="540" height="72" rx="12" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1" id="rs"/><text x="58" y="474" class="s" font-size="13" fill="#71717A">Scoreboard · Run in progress…</text></g>
+<g class="sc a"><rect x="40" y="432" width="540" height="72" rx="12" fill="#111114"/><rect x="40" y="432" width="540" height="72" rx="12" fill="rgba(239,68,68,0.12)" stroke="#EF4444" stroke-width="1.25"/><text x="58" y="463" class="s tn" font-size="22" fill="#F87171" font-weight="800">~$9,000 Blast Damage</text><text x="58" y="487" class="s" font-size="13" fill="#A1A1AA">240 DB rows lost · $1,800 refunded · VIP emails leaked</text></g>
+<rect x="608" y="120" width="564" height="396" rx="14" fill="rgba(255,255,255,0.015)" stroke="rgba(16,185,129,0.42)" stroke-width="1" id="pg"/>
+<rect x="648" y="120" width="484" height="1.5" fill="#10B981" opacity="0.7"/>
+<g transform="translate(630 144)"><circle r="4.5" fill="#10B981" class="ring" style="animation-delay:0.9s"/><circle r="4.5" fill="#10B981"/></g>
+<text x="644" y="149" class="s" font-size="15" fill="#34D399" font-weight="700">Protected by Rollikey</text>
+<text x="1156" y="149" class="m" font-size="12" fill="#71717A" text-anchor="end">Gates · 60s Airlock · LIFO Undo</text>
+<g class="pend p1 a"><rect x="620" y="164" width="540" height="58" rx="12" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1" id="g1"/><text x="638" y="198" class="m" font-size="12" fill="#71717A" font-weight="700">01</text><text x="668" y="198" class="s" font-size="13" fill="#71717A">Step 1 · Waiting for agent…</text></g>
+<g class="st k1 a"><rect x="620" y="164" width="540" height="58" rx="12" fill="#111114"/><rect x="620" y="164" width="540" height="58" rx="12" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/><text x="638" y="198" class="m" font-size="12" fill="#34D399" font-weight="700">01</text><text x="668" y="188" class="s" font-size="14.5" fill="#F4F4F5" font-weight="600">Blast-Radius Gate</text><text x="668" y="208" class="s" font-size="13" fill="#A1A1AA">Blocked 240-row delete (&gt;10 cap)</text><rect x="1048" y="181" width="100" height="24" rx="12" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/><text x="1098" y="197.32" class="m" font-size="12" fill="#34D399" font-weight="700" text-anchor="middle">Blocked</text></g>
+<g class="pend p2 a"><rect x="620" y="230" width="540" height="58" rx="12" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1" id="g2"/><text x="638" y="264" class="m" font-size="12" fill="#71717A" font-weight="700">02</text><text x="668" y="264" class="s" font-size="13" fill="#71717A">Step 2 · Waiting for agent…</text></g>
+<g class="st k2 a"><rect x="620" y="230" width="540" height="58" rx="12" fill="#111114"/><rect x="620" y="230" width="540" height="58" rx="12" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/><text x="638" y="264" class="m" font-size="12" fill="#34D399" font-weight="700">02</text><text x="668" y="254" class="s" font-size="14.5" fill="#F4F4F5" font-weight="600">Stripe Cap &amp; Hold</text><text x="668" y="274" class="s" font-size="13" fill="#A1A1AA">Blocked $1,800 refund (&gt;$1k cap)</text><rect x="1048" y="247" width="100" height="24" rx="12" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/><text x="1098" y="263.32" class="m" font-size="12" fill="#34D399" font-weight="700" text-anchor="middle">Auth-Hold</text></g>
+<g class="pend p3 a"><rect x="620" y="296" width="540" height="58" rx="12" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1" id="g3"/><text x="638" y="330" class="m" font-size="12" fill="#71717A" font-weight="700">03</text><text x="668" y="330" class="s" font-size="13" fill="#71717A">Step 3 · Waiting for agent…</text></g>
+<g class="st k3 a"><rect x="620" y="296" width="540" height="58" rx="12" fill="#111114"/><rect x="620" y="296" width="540" height="58" rx="12" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/><text x="638" y="330" class="m" font-size="12" fill="#34D399" font-weight="700">03</text><text x="668" y="320" class="s" font-size="14.5" fill="#F4F4F5" font-weight="600">S3 Vault + 60s Airlock</text><text x="668" y="340" class="s" font-size="13" fill="#A1A1AA">Bytes vaulted &amp; email trapped 60s</text><rect x="1048" y="313" width="100" height="24" rx="12" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/><text x="1098" y="329.32" class="m" font-size="12" fill="#34D399" font-weight="700" text-anchor="middle">Airlocked</text></g>
+<g class="pend p4 a"><rect x="620" y="362" width="540" height="58" rx="12" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1" id="g4"/><text x="638" y="396" class="m" font-size="12" fill="#71717A" font-weight="700">04</text><text x="668" y="396" class="s" font-size="13" fill="#71717A">Step 4 · Waiting for agent…</text></g>
+<g class="st k4 a"><rect x="620" y="362" width="540" height="58" rx="12" fill="#111114"/><rect x="620" y="362" width="540" height="58" rx="12" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/><text x="638" y="396" class="m" font-size="12" fill="#34D399" font-weight="700">04</text><text x="668" y="386" class="s" font-size="14.5" fill="#F4F4F5" font-weight="600">Crash → LIFO Revert (138ms)</text><text x="668" y="406" class="s" font-size="13" fill="#A1A1AA">Email cancelled · DB/S3 restored</text><rect x="1048" y="379" width="100" height="24" rx="12" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/><text x="1098" y="395.32" class="m" font-size="12" fill="#34D399" font-weight="700" text-anchor="middle">Restored</text></g>
+<g class="pend p5 a"><rect x="620" y="432" width="540" height="72" rx="12" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1" id="gs"/><text x="638" y="474" class="s" font-size="13" fill="#71717A">Scoreboard · Run in progress…</text></g>
+<g class="sc a"><rect x="620" y="432" width="540" height="72" rx="12" fill="#111114"/><rect x="620" y="432" width="540" height="72" rx="12" fill="rgba(16,185,129,0.14)" stroke="#10B981" stroke-width="1.25"/><text x="638" y="463" class="s tn" font-size="22" fill="#34D399" font-weight="700"><tspan font-size="22" font-weight="800">$0 Net Loss</tspan><tspan font-size="15"> · State Restored · 0 messages leaked</tspan></text><text x="638" y="487" class="s" font-size="13" fill="#A1A1AA">Bulk wipes blocked · 60s hold cancelled · Pre-state restored in 138ms</text></g>
+</svg>

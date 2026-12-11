@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="Rollikey Console · 4. Enterprise">
+<title>Rollikey Console · 4. Enterprise</title>
+<style>
+.s{font-family:-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;}
+.m{font-family:ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;}
+.tn{font-variant-numeric:tabular-nums;}
+.ring{transform-origin:0 0;animation:ring 1.8s cubic-bezier(.2,.8,.2,1) infinite;}
+@keyframes ring{0%{transform:scale(1);opacity:.55}100%{transform:scale(3);opacity:0}}
+.glow{animation:glow 2.4s ease-in-out infinite;}
+@keyframes glow{0%,100%{opacity:.35}50%{opacity:1}}
+
+.drain{transform-origin:0 0;animation:drain 12s linear infinite;}
+@keyframes drain{0%{transform:scaleX(1)}92%{transform:scaleX(0.04)}100%{transform:scaleX(1)}}
+.sweep{animation:glow 1.6s ease-in-out infinite;}
+
+@media (prefers-reduced-motion: reduce){
+.a,.ring,.glow,.drain,.sweep{animation:none!important;}
+.pend,.t1,.t2,.t3,.t4,.ring{opacity:0!important;}
+.tc,.tcb,.st,.sc{opacity:1!important;transform:none!important;}
+.prog{transform:none!important;opacity:1!important;}
+}
+</style>
+<defs><linearGradient id="spec" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#10B981" stop-opacity="0"/><stop offset="0.5" stop-color="#10B981" stop-opacity="0.95"/><stop offset="1" stop-color="#10B981" stop-opacity="0"/></linearGradient></defs>
+<rect x="0.5" y="0.5" width="1199" height="339" rx="20" fill="#0A0A0A" stroke="#222226" stroke-width="1"/><rect x="12.5" y="12.5" width="1175" height="315" rx="16" fill="#111114" stroke="#222226" stroke-width="1"/><rect x="180" y="12" width="840" height="1.5" fill="url(#spec)"/>
+<g transform="translate(30 24) scale(0.014493)"><path d="M966 287A679 679 0 0 0 465 1420L368 1527L748 1562L675 1198L568 1310A531 531 0 0 1 966 435Z" fill="#FFFFFF"/><path d="M966 287A679 679 0 0 0 465 1420L368 1527L748 1562L675 1198L568 1310A531 531 0 0 1 966 435Z" fill="#10B981" transform="rotate(180 966 966)"/><polygon points="752,973 820,908 911,999 1112,797 1180,864 911,1133" fill="#10B981"/></g>
+<text x="66" y="44" class="s" font-size="17" fill="#F4F4F5" font-weight="600">Console</text>
+<rect x="356" y="22" width="488" height="32" rx="12" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1"/>
+<text x="420" y="42.5" class="s" font-size="13" fill="#A1A1AA" font-weight="500" text-anchor="middle">1. Setup</text>
+<text x="540" y="42.5" class="s" font-size="13" fill="#A1A1AA" font-weight="500" text-anchor="middle">2. Monitor</text>
+<text x="660" y="42.5" class="s" font-size="13" fill="#A1A1AA" font-weight="500" text-anchor="middle">3. Guardrails</text>
+<rect x="720" y="26" width="120" height="24" rx="9" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/>
+<text x="780" y="42.5" class="s" font-size="13" fill="#34D399" font-weight="700" text-anchor="middle">4. Enterprise</text>
+<rect x="932" y="22" width="236" height="32" rx="16" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/>
+<g transform="translate(950 38)"><circle r="4" fill="#10B981" class="ring" style="animation-delay:0s"/><circle r="4" fill="#10B981"/></g>
+<text x="964" y="42.5" class="s" font-size="13" fill="#34D399" font-weight="600">Enterprise Tier · Okta SAML</text>
+<rect x="12.5" y="64" width="1175" height="1" fill="#222226"/>
+<g><rect x="32" y="76" width="1136" height="40" rx="12" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/><text x="52" y="101" class="s" font-size="13" fill="#A1A1AA"><tspan fill="#34D399" font-weight="700">Private VPC · Okta SAML SSO</tspan><tspan fill="#A1A1AA">   Corporate SSO (Okta, Entra ID &amp; SAML), multi-manager approval chains, private VPC hosting, multi-year audit retention.</tspan></text></g>
+<rect x="32" y="126" width="1136" height="104" rx="14" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1"/>
+<text x="48" y="151" class="s" font-size="15" fill="#F4F4F5" font-weight="700">Multi-Manager CFO Dollar Approval Queue</text>
+<rect x="1060" y="136" width="92" height="22" rx="11" fill="rgba(245,158,11,0.12)" stroke="rgba(245,158,11,0.36)" stroke-width="1"/><text x="1106" y="151.14" class="m" font-size="11.5" fill="#FBBF24" font-weight="700" text-anchor="middle">1 pending</text>
+<text x="48" y="171" class="s" font-size="12.5" fill="#A1A1AA">Signed in as cfo@acme.com (CFO) via Okta SSO</text>
+<g><rect x="44" y="182" width="1112" height="38" rx="10" fill="rgba(255,255,255,0.03)" stroke="#2E2E34" stroke-width="1"/><text x="60" y="205.5" class="m tn" font-size="12.5" fill="#71717A">Today 09:12:40</text><text x="200" y="205.5" class="s" font-size="13.5" fill="#F4F4F5" font-weight="600">Supplier Payout</text><text x="340" y="206" class="s tn" font-size="16" fill="#F4F4F5" font-weight="800">$12,400</text><text x="450" y="205.5" class="s" font-size="13" fill="#A1A1AA" font-weight="600">1 of 2 Approvals</text><text x="580" y="205.5" class="s" font-size="13" fill="#FBBF24" font-weight="600"><tspan>[VP Eng </tspan><tspan fill="#34D399" font-weight="700">✓</tspan><tspan> · Awaiting CFO]</tspan></text><rect x="984" y="187" width="160" height="28" rx="10" fill="#10B981"/><text x="1064" y="205.68" class="s" font-size="13" fill="#04130D" font-weight="700" text-anchor="middle">Approve as CFO</text></g>
+<g><rect x="32" y="240" width="1136" height="76" rx="14" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1"/><text x="48" y="264" class="s" font-size="15" fill="#F4F4F5" font-weight="700">1-to-7 Year Signed SHA-256 Compliance Export</text><text x="48" y="284" class="s" font-size="12.5" fill="#A1A1AA">Every snapshot, gate decision, and approval signed for your auditors. Retention window 365 to 2,555 days.</text><text x="48" y="304" class="m" font-size="12" fill="#34D399">sha256 9f2c4e7a1b03…d5e41a · 2,555-day retention</text><rect x="910" y="260" width="240" height="36" rx="10" fill="rgba(255,255,255,0.04)" stroke="#2E2E34" stroke-width="1"/><text x="1030" y="282.68" class="s" font-size="13" fill="#F4F4F5" font-weight="600" text-anchor="middle">Request Enterprise Quote →</text></g>
+</svg>

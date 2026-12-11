@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="Rollikey Console · 3. Guardrails">
+<title>Rollikey Console · 3. Guardrails</title>
+<style>
+.s{font-family:-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;}
+.m{font-family:ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;}
+.tn{font-variant-numeric:tabular-nums;}
+.ring{transform-origin:0 0;animation:ring 1.8s cubic-bezier(.2,.8,.2,1) infinite;}
+@keyframes ring{0%{transform:scale(1);opacity:.55}100%{transform:scale(3);opacity:0}}
+.glow{animation:glow 2.4s ease-in-out infinite;}
+@keyframes glow{0%,100%{opacity:.35}50%{opacity:1}}
+
+.drain{transform-origin:0 0;animation:drain 12s linear infinite;}
+@keyframes drain{0%{transform:scaleX(1)}92%{transform:scaleX(0.04)}100%{transform:scaleX(1)}}
+.sweep{animation:glow 1.6s ease-in-out infinite;}
+
+@media (prefers-reduced-motion: reduce){
+.a,.ring,.glow,.drain,.sweep{animation:none!important;}
+.pend,.t1,.t2,.t3,.t4,.ring{opacity:0!important;}
+.tc,.tcb,.st,.sc{opacity:1!important;transform:none!important;}
+.prog{transform:none!important;opacity:1!important;}
+}
+</style>
+<defs><linearGradient id="spec" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#10B981" stop-opacity="0"/><stop offset="0.5" stop-color="#10B981" stop-opacity="0.95"/><stop offset="1" stop-color="#10B981" stop-opacity="0"/></linearGradient></defs>
+<rect x="0.5" y="0.5" width="1199" height="339" rx="20" fill="#0A0A0A" stroke="#222226" stroke-width="1"/><rect x="12.5" y="12.5" width="1175" height="315" rx="16" fill="#111114" stroke="#222226" stroke-width="1"/><rect x="180" y="12" width="840" height="1.5" fill="url(#spec)"/>
+<g transform="translate(30 24) scale(0.014493)"><path d="M966 287A679 679 0 0 0 465 1420L368 1527L748 1562L675 1198L568 1310A531 531 0 0 1 966 435Z" fill="#FFFFFF"/><path d="M966 287A679 679 0 0 0 465 1420L368 1527L748 1562L675 1198L568 1310A531 531 0 0 1 966 435Z" fill="#10B981" transform="rotate(180 966 966)"/><polygon points="752,973 820,908 911,999 1112,797 1180,864 911,1133" fill="#10B981"/></g>
+<text x="66" y="44" class="s" font-size="17" fill="#F4F4F5" font-weight="600">Console</text>
+<rect x="356" y="22" width="488" height="32" rx="12" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1"/>
+<text x="420" y="42.5" class="s" font-size="13" fill="#A1A1AA" font-weight="500" text-anchor="middle">1. Setup</text>
+<text x="540" y="42.5" class="s" font-size="13" fill="#A1A1AA" font-weight="500" text-anchor="middle">2. Monitor</text>
+<rect x="600" y="26" width="120" height="24" rx="9" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/>
+<text x="660" y="42.5" class="s" font-size="13" fill="#34D399" font-weight="700" text-anchor="middle">3. Guardrails</text>
+<text x="780" y="42.5" class="s" font-size="13" fill="#A1A1AA" font-weight="500" text-anchor="middle">4. Enterprise</text>
+<rect x="932" y="22" width="236" height="32" rx="16" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/>
+<g transform="translate(950 38)"><circle r="4" fill="#10B981" class="ring" style="animation-delay:0s"/><circle r="4" fill="#10B981"/></g>
+<text x="964" y="42.5" class="s" font-size="13" fill="#34D399" font-weight="600">Armed · SaaS Billing Preset</text>
+<rect x="12.5" y="64" width="1175" height="1" fill="#222226"/>
+<g><rect x="32" y="78" width="210" height="32" rx="16" fill="rgba(16,185,129,0.14)" stroke="rgba(16,185,129,0.42)" stroke-width="1"/><text x="137" y="98.5" class="s" font-size="13" fill="#34D399" font-weight="700" text-anchor="middle">✓ SaaS Billing &amp; Stripe</text></g>
+<g><rect x="254" y="78" width="210" height="32" rx="16" fill="rgba(255,255,255,0.03)" stroke="#2E2E34" stroke-width="1"/><text x="359" y="98.5" class="s" font-size="13" fill="#A1A1AA" font-weight="600" text-anchor="middle">Outbound Comms Lock</text></g>
+<g><rect x="476" y="78" width="210" height="32" rx="16" fill="rgba(255,255,255,0.03)" stroke="#2E2E34" stroke-width="1"/><text x="581" y="98.5" class="s" font-size="13" fill="#A1A1AA" font-weight="600" text-anchor="middle">High-Throughput Ops</text></g>
+<text x="1168" y="99" class="s" font-size="12.5" fill="#71717A" text-anchor="end">Changes hot-apply to your Console</text>
+<rect x="32" y="122" width="1136" height="194" rx="14" fill="rgba(255,255,255,0.03)" stroke="#222226" stroke-width="1"/>
+<text x="48" y="148" class="s" font-size="15" fill="#F4F4F5" font-weight="700">Blast-Radius Caps</text>
+<rect x="1016" y="132" width="136" height="30" rx="10" fill="#10B981"/><text x="1084" y="151.68" class="s" font-size="13" fill="#04130D" font-weight="700" text-anchor="middle">Apply</text>
+<g><rect x="48" y="172" width="266" height="128" rx="12" fill="rgba(255,255,255,0.025)" stroke="#2E2E34" stroke-width="1"/><text x="66" y="200" class="s" font-size="12.5" fill="#A1A1AA" font-weight="500">Max Rows per Query</text><text x="66" y="248" class="s tn" font-size="34" fill="#F4F4F5" font-weight="800">10 Rows</text><text x="66" y="280" class="m" font-size="11.5" fill="#34D399">ROLLIKEY_MAX_ROWS</text></g>
+<g><rect x="326" y="172" width="266" height="128" rx="12" fill="rgba(255,255,255,0.025)" stroke="#2E2E34" stroke-width="1"/><text x="344" y="200" class="s" font-size="12.5" fill="#A1A1AA" font-weight="500">Max Single Payment USD</text><text x="344" y="248" class="s tn" font-size="34" fill="#F4F4F5" font-weight="800">$1,000</text><text x="344" y="280" class="m" font-size="11.5" fill="#34D399">ROLLIKEY_MAX_AMOUNT_CENTS</text></g>
+<g><rect x="604" y="172" width="266" height="128" rx="12" fill="rgba(255,255,255,0.025)" stroke="#2E2E34" stroke-width="1"/><text x="622" y="200" class="s" font-size="12.5" fill="#A1A1AA" font-weight="500">Airlock Hold Seconds</text><text x="622" y="248" class="s tn" font-size="34" fill="#F4F4F5" font-weight="800">60s</text><text x="622" y="280" class="m" font-size="11.5" fill="#34D399">ROLLIKEY_AIRLOCK_SECONDS</text></g>
+<g><rect x="882" y="172" width="266" height="128" rx="12" fill="rgba(255,255,255,0.025)" stroke="#2E2E34" stroke-width="1"/><text x="900" y="200" class="s" font-size="12.5" fill="#A1A1AA" font-weight="500">Max Run Dollars</text><text x="900" y="248" class="s tn" font-size="34" fill="#F4F4F5" font-weight="800">$10,000</text><text x="900" y="280" class="m" font-size="11.5" fill="#34D399">ROLLIKEY_MAX_RUN_DOLLARS</text></g>
+</svg>
