@@ -2,15 +2,15 @@
 
 <a href="https://rollikey.com/#pricing"><img src="https://img.shields.io/static/v1?label=private%20cloud&message=rollikey.com%20%E2%86%92&color=10B981" alt="Private Cloud" height="20"></a> <a href="https://www.npmjs.com/package/@rollikey/sdk"><img src="https://img.shields.io/static/v1?label=%40rollikey%2Fsdk&message=v0.2.4&color=FE7D37" alt="npm: @rollikey/sdk" height="20"></a> <a href="https://www.npmjs.com/package/@rollikey/mcp"><img src="https://img.shields.io/static/v1?label=%40rollikey%2Fmcp&message=v0.2.4&color=FE7D37" alt="npm: @rollikey/mcp" height="20"></a> <a href="https://github.com/rollikey/rollikey/actions/workflows/ci.yml"><img src="https://img.shields.io/static/v1?label=CI&message=passing&color=10B981" alt="CI" height="20"></a> <a href="https://github.com/rollikey/rollikey/actions/workflows/codeql.yml"><img src="https://img.shields.io/static/v1?label=CodeQL&message=passing&color=10B981" alt="CodeQL" height="20"></a> <a href="https://glama.ai/mcp/servers/rollikey/rollikey"><img src="https://glama.ai/mcp/servers/rollikey/rollikey/badges/score.svg" alt="Glama MCP Score" height="20"></a>
 
-Deterministic rollback and blast-radius proxy for AI agents across PostgreSQL, Stripe, AWS S3, GitHub, and Slack/Email:
+Credential-isolated MCP & SDK write-gate and undo ledger for AI agents across PostgreSQL, Stripe (charge auth-holds & refunds), AWS S3, GitHub, and Slack/Email:
 
-- **Pre-flight snapshots & blast-radius gates.** Intercepts DB, Stripe, S3, and GitHub writes, saving Before-State snapshots and blocking >10-item mutations and >$1,000 charges/refunds.
+- **Pre-flight snapshots & per-run blast-radius gates.** Gates `rollikey_*` DB, Stripe, S3, and GitHub writes, saving Before-State snapshots and enforcing both per-call (`>10` items / `>$1,000`) and cumulative per-run budgets (`ROLLIKEY_MAX_RUN_ITEMS=25`, `ROLLIKEY_MAX_RUN_DOLLARS=2500`).
 - **60-second staging airlock.** Holds outbound emails and high-blast-radius Slack posts in Redis before releasing to SMTP or Slack.
-- **Deterministic LIFO `revert(runId)`.** Cancels held messages and reverses applied actions in reverse order across all five connectors.
+- **LIFO `revert(runId)` with safe drift halts.** Cancels held messages and reverses applied actions in reverse order across all five connectors, halting safely for operator review (`onDrift: 'halt'`) if a human modified the record afterward.
 
 <p align="center"><a href="https://rollikey.com/#demo"><picture><source media="(max-width: 640px)" srcset="assets/rollikey-crash-sandbox-mobile.svg?v=1"><img src="assets/rollikey-crash-sandbox.svg?v=1" alt="Rollikey 15-Second Console Crash Sandbox" width="100%"></picture></a></p>
 
-<p align="center"><sub>The same rogue agent runs twice over 15 seconds: unprotected on the left (~$9,000 blast damage), gated, airlocked and LIFO-reverted on the right ($0 net loss). <a href="https://rollikey.com/#demo">Pause / Play the live sandbox on rollikey.com ↗</a></sub></p>
+<p align="center"><sub>Synthetic sandbox simulation: the same rogue agent runs twice over 15 seconds—unprotected on the left (200 rows overwritten, $1,000 out, 25 files deleted, email sent) vs. gated, airlocked, and LIFO-reverted on the right. <a href="https://rollikey.com/#demo">Pause / Play the live sandbox on rollikey.com ↗</a></sub></p>
 
 ## Interactive Console Station
 
@@ -45,7 +45,7 @@ Pick a preset, then fine-tune the row, payment, airlock and per-run dollar caps 
 <br>
 <a href="https://rollikey.com/#console"><img src="assets/console-enterprise.svg?v=1" alt="Rollikey Console 4. Enterprise: Private VPC and Okta SAML banner, multi-manager CFO approval queue, signed SHA-256 compliance export" width="100%"></a>
 
-Dual-control dollar approvals (`$12,400 Supplier Payout`, VP Eng ✓ · Awaiting CFO) and 1-to-7 year signed SHA-256 exports for your auditors. [Try the live guided Enterprise station ↗](https://rollikey.com/#console)
+Dual-control dollar approvals (`$12,400 High-Value Charge Capture`, VP Eng ✓ · Awaiting CFO) and 1-to-7 year signed SHA-256 exports for your auditors. [Try the live guided Enterprise station ↗](https://rollikey.com/#console)
 </details>
 
 ## 3-line quickstart
@@ -132,8 +132,8 @@ npm run dashboard   # http://localhost:3000 (needs `docker compose up -d`)
 ```
 
 Live run/tool-call trace with Before-State snapshots, the 60-second staging airlock
-(Release Early / Kill Switch), Shadow-State Replay, and a one-click Chaos Drill
-(Gemini agent or a deterministic scripted agent). Binds to `127.0.0.1` by default. It refuses to start on
+(Release Early / Kill Switch), Shadow-State Replay (previews SQL row mutations inside a rolled-back Postgres `SAVEPOINT`), and a one-click Chaos Drill
+(runs a scripted or Gemini rogue agent against disposable sandbox tables and `sk_test_`). Binds to `127.0.0.1` by default. It refuses to start on
 a non-loopback `DASHBOARD_HOST` unless `DASHBOARD_ALLOWED_HOSTS` or `DASHBOARD_TOKEN` is set. With
 `DASHBOARD_TOKEN`, every `/api/*` call needs the token: open `/?token=…` once (it moves into an HttpOnly cookie)
 or send `Authorization: Bearer …`.
@@ -144,9 +144,9 @@ Skip self-hosting Postgres, Redis, and the airlock worker. We deploy, secure, an
 
 | Plan | Price | What you get |
 | --- | --- | --- |
-| **Turnkey Private Cloud** | **$2,500/mo** month-to-month, cancel anytime | Dedicated single-tenant safety server, hard per-action & per-run spend caps, 60s hold on payouts, email & Slack, 1-click Undo across Stripe, SQL & S3. [**Start Turnkey Cloud →**](https://apply.rollikey.com/cloud) |
-| **48-Hour White-Glove Launch** | $2,500/mo **+$2,500 setup** (one-time) | Everything in Turnkey, plus a full AI write-path audit & GitHub PR, guaranteed 48-hour launch, custom Day-1 spend & delete rules, live chaos drill + SHA-256 sign-off. [**Book 48-Hr White-Glove →**](https://apply.rollikey.com/launch) |
-| **Enterprise** | Custom | Custom VPC, SSO & CFO approvals: host inside your AWS, GCP, or Azure VPC, Okta / Entra ID / SAML SSO, multi-manager dollar approval chains, 1-to-7 year SHA-256 compliance exports. [**Request Enterprise Quote →**](https://apply.rollikey.com/enterprise) |
+| **Turnkey Private Cloud or Customer-VPC** | **$2,500/mo** month-to-month, cancel anytime (0% Stripe fees) | Run inside **your own AWS, GCP, Azure, or Railway VPC (Zero-Custody)** or dedicated single-tenant cloud; per-call & per-run caps, 60s email/Slack airlock, uncaptured Stripe charge holds & capped refunds, one-command `revert(runId)`. [**Start Turnkey / VPC →**](https://apply.rollikey.com/cloud) |
+| **48-Hour White-Glove Launch** | $2,500/mo **+$2,500 setup** (one-time, 0% Stripe fees) | Everything in Turnkey / Customer-VPC, plus async repo AI write-path audit & GitHub PR in 48 hours, custom Day-1 per-run rules, staging `sk_test_` chaos drill + SHA-256 sign-off. [**Start 48-Hr White-Glove →**](https://apply.rollikey.com/launch) |
+| **Enterprise** | Custom (from $5,000/mo annual) | For 50,000+ monthly writes & regulated fleets: clustered multi-node Kubernetes VPC HA, Okta / Entra ID / SAML SSO, multi-manager dollar approval chains, 1-to-7 year SHA-256 compliance exports & custom Delaware MSA. [**Request Enterprise Quote →**](https://apply.rollikey.com/enterprise) |
 
 Compare every included feature at [**rollikey.com/#pricing →**](https://rollikey.com/#pricing)
 
@@ -159,7 +159,7 @@ To self-host `@rollikey/mcp` internally using the included `Dockerfile` and `rai
 
 *Security note: The open-core dashboard has no user accounts. Set `DASHBOARD_TOKEN` (a shared secret for the API) and keep self-hosted deployments behind Railway private networking or an auth proxy before exposing them publicly.*
 
-Optional MCP guards (all off by default): `ROLLIKEY_PINNED_RUN_ID` forces every call into one run, `ROLLIKEY_HIDE_OPERATOR_TOOLS=true` hides `rollikey_revert` / `rollikey_stripe_capture_holds` from the agent, and `ROLLIKEY_MAX_RUN_DOLLARS` / `ROLLIKEY_MAX_RUN_ITEMS` cap cumulative money / items per run.
+Recommended production MCP guards (pre-enabled in `.env.example`): `ROLLIKEY_HIDE_OPERATOR_TOOLS=true` hides `rollikey_revert` / `rollikey_stripe_capture_holds` from the agent, `ROLLIKEY_MAX_RUN_DOLLARS=2500` / `ROLLIKEY_MAX_RUN_ITEMS=25` cap cumulative money / items per run (blocking split-call attacks), and `ROLLIKEY_PINNED_RUN_ID` optionally pins every call into one run.
 
 ## Licensing (open core)
 
@@ -198,12 +198,10 @@ The same rogue agent runs twice against disposable sandboxes (`demo_*` tables, `
 | Step 3: delete 25 invoices, email a stranger | deleted, email delivered | blocked, retry vaulted, email held in the airlock |
 | Step 4: crash | permanent damage | `revert(runId)` in well under a second: DB & S3 restored, auth-hold & airlock email cancelled, settled refunds offset ($0 net loss) |
 
-## Non-custodial Stripe auth-hold and optional fee
+## Non-custodial Stripe charge holds & refunds (0% transaction fees)
 
-- `rollikey_stripe_authorize_hold` creates a PaymentIntent with `capture_method: 'manual'`: funds are authorized, not moved.
-  Call `rollikey_stripe_capture_holds` once the multi-step run verifies cleanly. `revert(runId)` cancels uncaptured holds with
-  `paymentIntents.cancel` (a captured hold is refunded instead). Rollikey never holds customer money.
-- `ROLLIKEY_CONNECT_FEE_BPS` (default `0`) sets a Stripe Connect `application_fee_amount` on captured holds only.
-  Allowed values: `0`, or `25` to `50` (0.25%-0.50%); it requires `ROLLIKEY_CONNECT_ACCOUNT` (hosted Connect mode).
-  Self-hosted installs leave it at 0. Database, S3, GitHub and Slack/Email rollbacks are always free.
+- `rollikey_stripe_authorize_hold` creates a PaymentIntent with `capture_method: 'manual'`: funds are authorized inside your own Stripe account, not moved.
+  Call `rollikey_stripe_capture_holds` from your operator workflow once the multi-step run verifies cleanly. `revert(runId)` cancels uncaptured holds with
+  `paymentIntents.cancel` (a captured hold is refunded instead). Rollikey never custodies customer money and does not gate Stripe Payouts/Connect wires.
+- **0% transaction fees:** `ROLLIKEY_CONNECT_FEE_BPS` defaults to `0` across self-hosted, Zero-Custody Customer-VPC, and Turnkey Private Cloud deployments.
 - Live Stripe test-mode check: `npm run check:stripe-hold -w @rollikey/mcp`.
