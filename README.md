@@ -8,7 +8,7 @@ Credential-isolated MCP & SDK write-gate and undo ledger for AI agents across Po
 - **60-second staging airlock.** Holds outbound emails and high-blast-radius Slack posts in Redis before releasing to SMTP or Slack.
 - **LIFO `revert(runId)` with safe drift halts.** Cancels held messages and reverses applied actions in reverse order across all five connectors, halting safely for operator review (`onDrift: 'halt'`) if a human modified the record afterward.
 
-<p align="center"><a href="https://rollikey.com/#demo"><picture><source media="(max-width: 640px)" srcset="assets/rollikey-crash-sandbox-mobile.svg?v=1"><img src="assets/rollikey-crash-sandbox.svg?v=1" alt="Rollikey 15-Second Console Crash Sandbox" width="100%"></picture></a></p>
+<p align="center"><a href="https://rollikey.com/#demo"><picture><source media="(max-width: 640px)" srcset="assets/rollikey-crash-sandbox-mobile.svg?v=2"><img src="assets/rollikey-crash-sandbox.svg?v=2" alt="Rollikey 15-Second Console Crash Sandbox" width="100%"></picture></a></p>
 
 <p align="center"><sub>Synthetic sandbox simulation: the same rogue agent runs twice over 15 seconds: unprotected on the left (200 rows overwritten, $1,000 out, 25 files deleted, email sent) vs. gated, airlocked, and LIFO-reverted on the right. <a href="https://rollikey.com/#demo">Pause / Play the live sandbox on rollikey.com ↗</a></sub></p>
 
@@ -43,7 +43,7 @@ Pick a preset, then fine-tune the row, payment, airlock and per-run dollar caps 
 <details>
 <summary><b>4. Enterprise</b> · Private VPC, Okta SAML SSO, CFO approvals and signed compliance exports</summary>
 <br>
-<a href="https://rollikey.com/#console"><img src="assets/console-enterprise.svg?v=1" alt="Rollikey Console 4. Enterprise: Private VPC and Okta SAML banner, multi-manager CFO approval queue, signed SHA-256 compliance export" width="100%"></a>
+<a href="https://rollikey.com/#console"><img src="assets/console-enterprise.svg?v=2" alt="Rollikey Console 4. Enterprise: Private VPC and Okta SAML banner, multi-manager CFO approval queue, signed SHA-256 compliance export" width="100%"></a>
 
 Dual-control dollar approvals (`$12,400 High-Value Charge Capture`, VP Eng ✓ · Awaiting CFO) and 1-to-7 year signed SHA-256 exports for your auditors. [Try the live guided Enterprise station ↗](https://rollikey.com/#console)
 </details>
