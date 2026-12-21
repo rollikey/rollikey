@@ -10,7 +10,7 @@ Credential-isolated MCP & SDK write-gate and undo ledger for AI agents across Po
 
 <p align="center"><a href="https://rollikey.com/#demo"><picture><source media="(max-width: 640px)" srcset="assets/rollikey-crash-sandbox-mobile.svg?v=1"><img src="assets/rollikey-crash-sandbox.svg?v=1" alt="Rollikey 15-Second Console Crash Sandbox" width="100%"></picture></a></p>
 
-<p align="center"><sub>Synthetic sandbox simulation: the same rogue agent runs twice over 15 seconds—unprotected on the left (200 rows overwritten, $1,000 out, 25 files deleted, email sent) vs. gated, airlocked, and LIFO-reverted on the right. <a href="https://rollikey.com/#demo">Pause / Play the live sandbox on rollikey.com ↗</a></sub></p>
+<p align="center"><sub>Synthetic sandbox simulation: the same rogue agent runs twice over 15 seconds: unprotected on the left (200 rows overwritten, $1,000 out, 25 files deleted, email sent) vs. gated, airlocked, and LIFO-reverted on the right. <a href="https://rollikey.com/#demo">Pause / Play the live sandbox on rollikey.com ↗</a></sub></p>
 
 ## Interactive Console Station
 
@@ -144,7 +144,7 @@ Skip self-hosting Postgres, Redis, and the airlock worker. We deploy, secure, an
 
 | Plan | Price | What you get |
 | --- | --- | --- |
-| **Turnkey Private Cloud or Customer-VPC** | **$2,500/mo** month-to-month, cancel anytime (0% Stripe fees) | Run inside **your own AWS, GCP, Azure, or Railway VPC (Zero-Custody)** or dedicated single-tenant cloud; per-call & per-run caps, 60s email/Slack airlock, uncaptured Stripe charge holds & capped refunds, one-command `revert(runId)`. [**Start Turnkey / VPC →**](https://apply.rollikey.com/cloud) |
+| **Turnkey Private Cloud or Customer-VPC** | **$2,500/mo** month-to-month, cancel anytime (0% Stripe fees) | Run inside **your own AWS, GCP, or Azure VPC (Zero-Custody)** or dedicated single-tenant cloud; per-call & per-run caps, 60s email/Slack airlock, uncaptured Stripe charge holds & capped refunds, one-command `revert(runId)`. [**Start Turnkey / VPC →**](https://apply.rollikey.com/cloud) |
 | **48-Hour White-Glove Launch** | $2,500/mo **+$2,500 setup** (one-time, 0% Stripe fees) | Everything in Turnkey / Customer-VPC, plus async repo AI write-path audit & GitHub PR in 48 hours, custom Day-1 per-run rules, staging `sk_test_` chaos drill + SHA-256 sign-off. [**Start 48-Hr White-Glove →**](https://apply.rollikey.com/launch) |
 | **Enterprise** | Custom (from $5,000/mo annual) | For 50,000+ monthly writes & regulated fleets: clustered multi-node Kubernetes VPC HA, Okta / Entra ID / SAML SSO, multi-manager dollar approval chains, 1-to-7 year SHA-256 compliance exports & custom Delaware MSA. [**Request Enterprise Quote →**](https://apply.rollikey.com/enterprise) |
 
@@ -159,7 +159,7 @@ To self-host `@rollikey/mcp` internally using the included `Dockerfile` and `rai
 
 *Security note: The open-core dashboard has no user accounts. Set `DASHBOARD_TOKEN` (a shared secret for the API) and keep self-hosted deployments behind Railway private networking or an auth proxy before exposing them publicly.*
 
-Recommended production MCP guards (pre-enabled in `.env.example`): `ROLLIKEY_HIDE_OPERATOR_TOOLS=true` hides `rollikey_revert` / `rollikey_stripe_capture_holds` from the agent, `ROLLIKEY_MAX_RUN_DOLLARS=2500` / `ROLLIKEY_MAX_RUN_ITEMS=25` cap cumulative money / items per run (blocking split-call attacks), and `ROLLIKEY_PINNED_RUN_ID` optionally pins every call into one run.
+Recommended production MCP guards (off by default in local sandboxes; enable in production): `ROLLIKEY_HIDE_OPERATOR_TOOLS=true` hides `rollikey_revert` / `rollikey_stripe_capture_holds` from the agent, `ROLLIKEY_MAX_RUN_DOLLARS=2500` / `ROLLIKEY_MAX_RUN_ITEMS=25` cap cumulative money / items per run (blocking split-call attacks), and `ROLLIKEY_PINNED_RUN_ID` optionally pins every call into one run.
 
 ## Licensing (open core)
 
