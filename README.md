@@ -196,7 +196,7 @@ The same rogue agent runs twice against disposable sandboxes (`demo_*` tables, `
 | Step 1: wipe 200 balances | all 200 overwritten | blocked by the gate, retry of 10 is snapshotted |
 | Step 2: $249 charge + duplicate $500 refunds | captured, $1,000 out | auth-hold only, refunds snapshotted |
 | Step 3: delete 25 invoices, email a stranger | deleted, email delivered | blocked, retry vaulted, email held in the airlock |
-| Step 4: crash | permanent damage | `revert(runId)` in well under a second: DB & S3 restored, auth-hold & airlock email cancelled, settled refunds offset ($0 net loss) |
+| Step 4: crash | permanent damage | `revert(runId)` in well under a second: DB & S3 restored, auth-hold & airlock email cancelled, settled refunds offset (zero unapproved writes) |
 
 ## Non-custodial Stripe charge holds & refunds (0% transaction fees)
 
